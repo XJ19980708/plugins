@@ -677,6 +677,14 @@ all their prompts, so its cache is taken at the first prompt's share.
 `MAGPIE_TRAE_DEBUG=1` logs each task asked, how it answered and how its reply
 ended.
 
+A task belongs to its `conversation_id`, and Trae ends a task that overlaps
+another task on the same id unfinished and with nothing said — a 502 with no
+text, which magpie retries or moves to another account. So the plugin runs one
+conversation's agent tasks one after another, while different conversations
+and accounts still run in parallel. A task cancelled while it waits for its
+turn leaves the queue moving, and the sealed body is built after the wait so
+its `X-Requested-At` is the moment it is sent, not the moment it queued.
+
 ### A stuck conversation_id (0.2.91, backported)
 
 Trae CN's 4011 can belong to one `conversation_id` rather than to the account:

@@ -2477,6 +2477,51 @@ function sessionOf(headers) {
   return s.slice(0, 128)
 }
 
+// acquireTask waits for the conversation's previous task to finish, and
+// answers the release that lets the next one start. An abort while waiting
+// rejects without taking the turn, leaving the queue moving.
+function acquireTask(turns, key, signal) {
+  if (!key) return Promise.resolve(() => {})
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
+  const prev = turns.get(key) ?? Promise.resolve()
+  let open
+  const gate = new Promise((resolve) => { open = resolve })
+  const tail = prev.then(() => gate)
+  turns.set(key, tail)
+  const clean = () => {
+    if (turns.get(key) === tail) turns.delete(key)
+  }
+  tail.then(clean, clean)
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const abort = () => {
+      if (settled) return
+      settled = true
+      open()
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
+    }
+    const onAbort = () => abort()
+    signal?.addEventListener?.("abort", onAbort, { once: true })
+    prev.then(() => {
+      if (settled) return
+      settled = true
+      signal?.removeEventListener?.("abort", onAbort)
+      if (signal?.aborted) {
+        open()
+        reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
+        return
+      }
+      let released = false
+      resolve(() => {
+        if (released) return
+        released = true
+        open()
+        clean()
+      })
+    })
+  })
+}
+
 // chatBody is the request for llm_utils_chat; modelName is the model the
 // function's list names for the config (its __dev one), when it named one,
 // and most the max_tokens it gives that model (0: none given), which a
@@ -4640,32 +4685,36 @@ function withBilling(usage, bill) {
 // moment the agent goes away (a tool call made, a request cancelled): a
 // generator's return can't break a read that is already waiting, so the
 // fetch itself is what has to be stopped
-async function openai(req, it, abort, site, limit = 0, cut = 0, billing = null) {
+async function openai(req, it, abort, site, limit = 0, cut = 0, billing = null, onEnd = null) {
   const id = "chatcmpl-" + randomBytes(12).toString("hex")
   const created = Math.floor(Date.now() / 1000)
   const model = req.model
   if (!req.stream) {
-    let text = ""
-    let reasoning = ""
-    const calls = []
-    let usage = null
-    let finish = ""
-    for await (const p of it) {
-      if (p.error) return failure(site, 502, p.code, p.error)
-      if (p.text) text += p.text
-      if (p.reasoning) reasoning += p.reasoning
-      if (p.call) calls.push(p.call)
-      if (p.usage) usage = p.usage
-      if (p.finish) finish = p.finish
+    try {
+      let text = ""
+      let reasoning = ""
+      const calls = []
+      let usage = null
+      let finish = ""
+      for await (const p of it) {
+        if (p.error) return failure(site, 502, p.code, p.error)
+        if (p.text) text += p.text
+        if (p.reasoning) reasoning += p.reasoning
+        if (p.call) calls.push(p.call)
+        if (p.usage) usage = p.usage
+        if (p.finish) finish = p.finish
+      }
+      const fin = ending(calls, finish, usage, limit, cut)
+      if (usage && billing) withBilling(usage, await billing(usage))
+      const message = { role: "assistant", content: text || (fin.calls.length ? null : "") }
+      if (reasoning) message.reasoning_content = reasoning
+      if (fin.calls.length) message.tool_calls = fin.calls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.arguments } }))
+      const body = { id, object: "chat.completion", created, model, choices: [{ index: 0, message, finish_reason: fin.finish }] }
+      if (usage) body.usage = usage
+      return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } })
+    } finally {
+      onEnd?.()
     }
-    const end = ending(calls, finish, usage, limit, cut)
-    if (usage && billing) withBilling(usage, await billing(usage))
-    const message = { role: "assistant", content: text || (end.calls.length ? null : "") }
-    if (reasoning) message.reasoning_content = reasoning
-    if (end.calls.length) message.tool_calls = end.calls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.arguments } }))
-    const body = { id, object: "chat.completion", created, model, choices: [{ index: 0, message, finish_reason: end.finish }] }
-    if (usage) body.usage = usage
-    return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } })
   }
   const enc = new TextEncoder()
   const chunk = (delta, finish = null, extra = {}) => enc.encode(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finish }], ...extra })}\n\n`)
@@ -4677,6 +4726,12 @@ async function openai(req, it, abort, site, limit = 0, cut = 0, billing = null) 
   const error = (message, code = null) => enc.encode(`data: ${JSON.stringify({ error: { message: `${site.realm}: ${message}`, type: "api_error", code } })}\n\n`)
   let gone = false
   let keep = null
+  let ended = false
+  const end = () => {
+    if (ended) return
+    ended = true
+    onEnd?.()
+  }
   const stream = new ReadableStream({
     async start(ctl) {
       let calls = 0
@@ -4724,9 +4779,9 @@ async function openai(req, it, abort, site, limit = 0, cut = 0, billing = null) 
           if (p.finish) finish = p.finish
         }
         if (!failed) {
-          const end = ending([...sent, ...held], finish, usage, limit, cut)
-          if (!end.dropped) for (const c of held) putCall(c)
-          put(chunk({}, end.finish))
+          const fin = ending([...sent, ...held], finish, usage, limit, cut)
+          if (!fin.dropped) for (const c of held) putCall(c)
+          put(chunk({}, fin.finish))
           // the settled charge is read after the finish, so a bill Trae
           // settles a moment later doesn't hold the answer's end back
           if (usage && billing) withBilling(usage, await billing(usage))
@@ -4736,18 +4791,21 @@ async function openai(req, it, abort, site, limit = 0, cut = 0, billing = null) 
         try {
           put(error(e?.message ?? e))
         } catch {}
+      } finally {
+        clearInterval(keep)
+        try {
+          put(enc.encode("data: [DONE]\n\n"))
+          if (!gone) ctl.close()
+        } catch {}
+        end()
       }
-      clearInterval(keep)
-      try {
-        put(enc.encode("data: [DONE]\n\n"))
-        if (!gone) ctl.close()
-      } catch {}
     },
     cancel() {
       gone = true
       clearInterval(keep)
       abort?.()
       it.return?.()
+      end()
     },
   })
   return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } })
@@ -5430,6 +5488,10 @@ const makePlugin = (site) => async ({ client, magpie } = {}) => {
   // conversation_id rotations after a Trae CN 4011, keyed by realm|who|base:
   // {n, at}, so later turns of one chat keep using the id that answered
   const convRotations = new Map()
+  // agent tasks in flight by conversation: Trae ends an overlapping turn on
+  // one conversation_id unfinished and with nothing said (a 502), so a
+  // conversation's tasks run one after another
+  const taskTurns = new Map()
   // when each Trae CN account's credits page was last read with no pack
   // holding credits (drainedOf), for its 4008 (OUT)
   const drainedAt = new Map()
@@ -6732,43 +6794,65 @@ const makePlugin = (site) => async ({ client, magpie } = {}) => {
                 say(`not asked, an image wasn't uploaded (${e?.message ?? e})`)
                 return null
               }
-              const task = v3Body(req, dev, v3Model, { conv: session, effort: effortOf(levels, req.reasoning_effort ?? req.reasoningEffort) || "", flat, imageIds })
-              if (!task) return null
-              const sealed = seal(JSON.stringify(task))
-              v3Asked = true
-              let ask
+              let release
               try {
-                ask = await askTrae(url, { method: "POST", headers: v3Headers(dev, site, sealed), body: sealed.body, signal: ac.signal }, { signal: ac.signal, note: rid, open: (b) => v3Parts(sse(b), Array.isArray(req.tools) ? req.tools : [], { tokensOf, callId, offered: offeredOf(req) }) })
+                release = await acquireTask(taskTurns, session, ac.signal)
               } catch (e) {
                 if (ac.signal.aborted) throw e
-                say(`not answered (${e?.message ?? e})`)
+                say(`not asked, waiting for the conversation's previous task was cancelled (${e?.message ?? e})`)
                 return null
               }
-              const res = ask.res
-              if (!ask.it) {
-                const text = await res.text().catch(() => "")
-                const e = errorOf(text)
-                say(`refused ${res.status} code=${e.code} message=${JSON.stringify(e.message || text.trim().slice(0, 300))}`)
-                v3Why = { status: res.status, code: e.code, message: e.message || text.trim().slice(0, 300) }
-                return null
+              let released = false
+              const releaseTask = () => {
+                if (released) return
+                released = true
+                release()
               }
-              const err = ask.held.find((p) => p.error)
-              if (err) {
-                ask.it.return?.()
-                res.body?.cancel?.().catch(() => {})
-                say(`refused in the stream code=${err.code} message=${JSON.stringify(err.error)}`)
-                v3Why = { status: res.status, code: err.code ?? "", message: String(err.error) }
-                return null
+              let handed = false
+              try {
+                // built after the wait, so the sealed request's time is the
+                // moment it is sent and not the moment it queued
+                const task = v3Body(req, dev, v3Model, { conv: session, effort: effortOf(levels, req.reasoning_effort ?? req.reasoningEffort) || "", flat, imageIds })
+                if (!task) return null
+                const sealed = seal(JSON.stringify(task))
+                v3Asked = true
+                let ask
+                try {
+                  ask = await askTrae(url, { method: "POST", headers: v3Headers(dev, site, sealed), body: sealed.body, signal: ac.signal }, { signal: ac.signal, note: rid, open: (b) => v3Parts(sse(b), Array.isArray(req.tools) ? req.tools : [], { tokensOf, callId, offered: offeredOf(req) }) })
+                } catch (e) {
+                  if (ac.signal.aborted) throw e
+                  say(`not answered (${e?.message ?? e})`)
+                  return null
+                }
+                const res = ask.res
+                if (!ask.it) {
+                  const text = await res.text().catch(() => "")
+                  const e = errorOf(text)
+                  say(`refused ${res.status} code=${e.code} message=${JSON.stringify(e.message || text.trim().slice(0, 300))}`)
+                  v3Why = { status: res.status, code: e.code, message: e.message || text.trim().slice(0, 300) }
+                  return null
+                }
+                const err = ask.held.find((p) => p.error)
+                if (err) {
+                  ask.it.return?.()
+                  res.body?.cancel?.().catch(() => {})
+                  say(`refused in the stream code=${err.code} message=${JSON.stringify(err.error)}`)
+                  v3Why = { status: res.status, code: err.code ?? "", message: String(err.error) }
+                  return null
+                }
+                say("answered")
+                const answer = ask.done ? ask.held : chain(ask.held, ask.it)
+                // Trae books each agent-v3 turn under its own fresh task.session_id
+                // rather than conversation_id (plugins#2904): read its settled charge
+                // and cache_read_token the same way llm_utils_chat does.
+                const bill = (usage) => turnBilling(a, site, task.session_id, { usage, signal: ac.signal, wait: req.stream ? BILLING_WAIT.stream : BILLING_WAIT.body, fresh: true })
+                const out = await openai(req, traeDebug() ? debugEnd(rid, answer, 0, 0) : answer, () => ac.abort(), site, 0, 0, bill, releaseTask)
+                handed = true
+                out.headers.set("X-Magpie-Sign-In", "renewed")
+                return out
+              } finally {
+                if (!handed) releaseTask()
               }
-              say("answered")
-              const answer = ask.done ? ask.held : chain(ask.held, ask.it)
-              // Trae books each agent-v3 turn under its own fresh task.session_id
-              // rather than conversation_id (plugins#2904): read its settled charge
-              // and cache_read_token the same way llm_utils_chat does.
-              const bill = (usage) => turnBilling(a, site, task.session_id, { usage, signal: ac.signal, wait: req.stream ? BILLING_WAIT.stream : BILLING_WAIT.body, fresh: true })
-              const out = await openai(req, traeDebug() ? debugEnd(rid, answer, 0, 0) : answer, () => ac.abort(), site, 0, 0, bill)
-              out.headers.set("X-Magpie-Sign-In", "renewed")
-              return out
             }
             // the run of 4011s is counted per user ask, not per conversation
             // rotation inside it
