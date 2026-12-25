@@ -645,7 +645,9 @@ knowing only its prompt (never a fork, and neither when there are two), `query`
 going to `prompt`. Trae's own agent type and reply language are left out where
 the tool has no place for them. Any other call, or one missing something the
 tool requires, goes on as the model made it.
-Trae Global and enterprise seats don't use it.
+Trae Global and enterprise seats don't use it (a Trae CN seat under
+Credits first chats on the consumer gateway, and its 4011 asks the task
+like a personal account's; the task is not used when Credits first is off).
 
 The task takes an image only uploaded, so the plugin uploads it first, as the
 same account (0.2.92, plugins#2836): `get_resource_upload_url` on the billing
@@ -674,6 +676,33 @@ from the cache on a second turn). A turn of several calls is booked there with
 all their prompts, so its cache is taken at the first prompt's share.
 `MAGPIE_TRAE_DEBUG=1` logs each task asked, how it answered and how its reply
 ended.
+
+### A stuck conversation_id (0.2.91, backported)
+
+Trae CN's 4011 can belong to one `conversation_id` rather than to the account:
+the same id is refused on every account while a fresh id answers on the same
+account (shuishuipingan/trae2api-hub#39, plugins#2836, #2409). When a 4011
+ends every function, device and the agent task for a Trae CN chat, the plugin
+asks the whole chat once more with a rotated `conversation_id` on the same
+account, and remembers that id in the plugin process for later turns of the
+chat so they do not go back to the stuck one. A second 4011 is reported as
+before: there is no third ask, and an HTTP 429 is never rotated. As far as
+Trae is concerned a rotated id is a new conversation, so its prompt-cache
+prefix and its usage row start over.
+
+A credits-first enterprise seat is rotated too: its consumer
+`llm_utils_chat` answers 4011 `access_rejected` and the credits path is the
+agent task, so a task 4011 is rotated and the task asked again before the
+seat falls back to the console's seat pool. In practice the console seat pool
+is only reached when the rotated task refuses as well (or when the seat is
+already marked refused for the run).
+
+An enterprise seat's sign-in often carries no uid or name (its console
+sign-in leaves both empty). The account the conversation_id and the
+per-account state are made for is then taken from the token's own id (or
+`user_id` / email), else the seat's device, so two enterprise seats no
+longer share one conversation_id — or one rotated id, which Trae answers
+with 4011 on the second seat to use it.
 
 ### When an ask doesn't become an answer
 
@@ -888,6 +917,26 @@ as its console's with no new sign-in (plugins#1516):
   the credits are a fallback the seat pool exhausts first is not known — no
   account has spent its pool to find out. A failure on the credits page or
   on the period leaves the seat pool standing.
+- **Credits first (`积分优先`, an option on the Trae CN provider):** when
+  turned on, a standard enterprise-console seat sends its model requests
+  to the consumer gateway (`trae-api-cn.mchost.guru`) — the same host a
+  console refusing chats (4245) already falls back to — which bills the
+  login's own Credits. Usage still reads the console's Seat Usage for
+  display, but marks it `aside`, and the Credits window becomes the one
+  magpie routes on. If the credits page names no allowance the account is
+  an error rather than falling back to the seat pool. Custom enterprise
+  model hosts are left alone, and enterprise-only models may not be listed
+  on the consumer gateway. When the consumer gateway answers 4011, the
+  agent task is asked first (as for a personal account); if the task also
+  ends on 4011 the conversation is rotated and the task asked once more
+  before the seat falls back to the console seat pool this run.
+  On that fallback the console's spelling of the model is sent: the
+  console lists the same config_name in another case
+  (`deepseek-v4.1-flash-1214` → `DeepSeek-V4.1-Flash-1214`,
+  `Doubao-Seed-2.1-Pro` → `Doubao-Seed-2.1-pro`) and answers 4001 param
+  invalid to the consumer gateway's spelling, which magpie showed as 502.
+  Consumer models the console doesn't list at all have no fallback.
+  Off by default: seats keep using the console and the seat pool.
 
 **Trae Global** — the dollar billing's entitlements:
 
