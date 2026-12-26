@@ -628,6 +628,15 @@ before it looks at the model (plugins#2998); 0.2.93-credits.7 sends both in
 `v3Headers()` (any value passes, both must be there). `llm_utils_chat` is
 still refused even with them; the credits path is the task.
 
+The task also answers a request too large for it with `4011
+access_rejected [U001]`, a refusal of that one request and not of the
+account (a 2.1 MB body of 328 turns was turned away whole while the same
+body cut to 41 turns answered and spent credits). Before 0.2.93-credits.8
+that 4011 was read as the seat's own refusal, which sent every request of
+the run to the console seat pool, spending no credits. 0.2.93-credits.8
+falls back to the console for that one request only; the next request asks
+the task first again, and the account is not marked refused.
+
 A host still on 0.2.82 or older answers the same 4011: it needs this
 release or newer. Magpie holds a plugin's automatic update while requests
 keep going through the plugins (up to 12 hours); Update on the Plugins page

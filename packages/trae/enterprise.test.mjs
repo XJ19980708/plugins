@@ -341,6 +341,33 @@ test("Credits first asks the agent task for an enterprise seat before falling ba
   expect(saved).toEqual([])
 })
 
+test("Credits first falls back to the console for one turn the agent task refused as too large (4011 access_rejected [U001]), the account not refused", async () => {
+  const { saved, client } = consoleApart()
+  f.route("POST /console/api/agent/v3/llm_utils_chat", ok)
+  f.route("POST /api/agent/v3/llm_utils_chat", () => json({ code: 4011, message: "access_rejected [U002]" }, 403))
+  let tasks = 0
+  f.route("POST /api/agent/v3/create_agent_task", () =>
+    ++tasks === 1
+      ? json({ code: 4011, message: "access_rejected [U001]" }, 403)
+      : sse([["thought", { thought: "via task" }], ["turn_completion", { task_completion: true }]]))
+  const hooks = await TraeCNAuthPlugin({ client, magpie: optionWith(true) })
+  const opts = await hooks.auth.loader(async () => signedIn({ api: ENT, host: ENT }))
+  const go = () => opts.fetch(opts.baseURL + "/chat/completions", { method: "POST", body: JSON.stringify({ model: "glm-5", messages: [{ role: "user", content: "hi" }] }) })
+  const res = await go()
+  expect(res.status).toBe(200)
+  expect(await res.text()).toContain("ok")
+  expect(chats()).toEqual(["/api/agent/v3/llm_utils_chat", "/console/api/agent/v3/llm_utils_chat"])
+  expect(saved).toEqual([])
+  // the next turn asks the task first again, not the console at once
+  f.seen.length = 0
+  const again = await go()
+  expect(again.status).toBe(200)
+  expect(await again.text()).toContain("via task")
+  expect(chats()).toEqual(["/api/agent/v3/llm_utils_chat"])
+  expect(f.seen.filter((r) => r.path === "/api/agent/v3/create_agent_task")).toHaveLength(1)
+  expect(saved).toEqual([])
+})
+
 test("Credits first rotates the conversation_id when the console ends on a stuck 4011", async () => {
   const { client } = consoleApart()
   f.route("POST /api/agent/v3/llm_utils_chat", () => json({ code: 4011, message: "access_rejected [U002]" }, 403))

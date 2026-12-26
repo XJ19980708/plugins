@@ -856,6 +856,12 @@ const REFUSED = [4011, "4011"]
 const taskRefusedRequest = (w, site) =>
   !!w && w.code !== "" && w.code != null && !REFUSED.includes(w.code) && !quotaCode(w.code) && !lapsedCode(w.code, site) &&
   w.status !== 401 && w.status !== 429 && w.status < 500 && !(w.status === 403 && (lapsedWords.test(w.message) || quotaWords.test(w.message)))
+// taskRefusedBySize: the task answered 4011 access_rejected [U001], a
+// refusal of this one request for its size (a long context), not of the
+// account: this request falls back to the console seat pool, the next one
+// asks the task first again
+const taskRefusedBySize = (w) =>
+  !!w && REFUSED.includes(w.code) && /access_rejected\s*\[U001\]/i.test(String(w.message ?? ""))
 // V3_HOLD is how long an account whose llm_utils_chat answered 4011 and
 // whose agent task answered instead chats on the task before
 // llm_utils_chat is asked first again
@@ -6686,8 +6692,13 @@ const makePlugin = (site) => async ({ client, magpie } = {}) => {
             // agent asked for.
             let askReq = req
             let entry = liveEntryOf(base)
+            // seatOnce: the agent task refused this one request for its size
+            // (4011 access_rejected [U001]); this request goes on through the
+            // console seat pool, the next one asks the task first again
+            let seatOnce = false
+            const hostNow = () => (seatOnce && site.hosts.console ? site.hosts.console : hostOf(a))
             const onSeatConsole = () =>
-              site.id === "trae-cn" && creditsFirst() && isEnterprise(a, site) && onConsole(hostOf(a)) && apiOf(a, site) === site.hosts.console
+              site.id === "trae-cn" && creditsFirst() && isEnterprise(a, site) && onConsole(hostNow()) && apiOf(a, site) === site.hosts.console
             const aimAtConsole = (id) => {
               const namedMax = modelNames.get(id + MAX)
               named = askedMax && namedMax ? namedMax : modelNames.get(id)
@@ -6760,7 +6771,7 @@ const makePlugin = (site) => async ({ client, magpie } = {}) => {
             // is asked under that name: cut to "qwen4" it was a model
             // Trae doesn't have, refused, and the chat's 4011 went out
             // instead (MingZee_mz on X)
-            const consumerSeat = site.id === "trae-cn" && creditsFirst() && isEnterprise(a, site) && hostOf(a) === site.hosts.api
+            const consumerSeat = site.id === "trae-cn" && creditsFirst() && isEnterprise(a, site) && hostNow() === site.hosts.api
             const v3able = site.id === "trae-cn" && (!isEnterprise(a, site) || consumerSeat)
             const v3Model = base.endsWith(MAX) && !entry ? base.slice(0, -MAX.length) : base
             let triedV3 = false
@@ -6863,7 +6874,7 @@ const makePlugin = (site) => async ({ client, magpie } = {}) => {
               why = null
               last = null
               v3Why = null
-              const canRotate = () => convRound === 0 && site.id === "trae-cn" && !ac.signal.aborted && rotationKey && why && why.status !== 429 && REFUSED.includes(why.code) && !taskRefusedRequest(v3Why, site)
+              const canRotate = () => convRound === 0 && site.id === "trae-cn" && !ac.signal.aborted && rotationKey && why && why.status !== 429 && REFUSED.includes(why.code) && !taskRefusedRequest(v3Why, site) && !taskRefusedBySize(v3Why)
               if (v3able && Date.now() - (onV3.get(who) ?? -Infinity) < V3_HOLD) {
                 const out = await askV3()
                 if (out?.ok) return out
@@ -6876,7 +6887,7 @@ const makePlugin = (site) => async ({ client, magpie } = {}) => {
                 if (left > 0) return gatewayRefusedResponse(left, signIn)
               }
               for (let round = 0; round < 2; round++) {
-              const host = hostOf(a)
+              const host = hostNow()
               if (onSeatConsole()) {
                 const consoleId = await consoleSpellingOf(a, who, askedModel)
                 if (consoleId) aimAtConsole(consoleId)
@@ -7106,8 +7117,10 @@ const makePlugin = (site) => async ({ client, magpie } = {}) => {
                 if (v3able && why && REFUSED.includes(why.code) && !(v3Asked && taskRefusedRequest(v3Why, site))) {
                   if (creditsGatewayRejects(host, a, why.code, why.message)) {
                     // the task refused the seat on the consumer gateway too:
-                    // fall back to the console seat pool this run
-                    creditsRefused.add(who)
+                    // fall back to the console seat pool this run, unless it
+                    // only turned this request away for its size
+                    if (taskRefusedBySize(v3Why)) seatOnce = true
+                    else creditsRefused.add(who)
                     readAt.delete(who)
                     continue
                   }
