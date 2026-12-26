@@ -395,6 +395,20 @@ test("the task's 4011 or a server error is not taken for a refusal of the reques
   }
 })
 
+test("a 4011 that says access_rejected is said as Trae refusing outside apps, not a rate limit (0.2.97)", async () => {
+  f = fakeTrae()
+  f.route(CHAT, () => sse([["error", { code: 4011, message: "access_rejected [U002]" }]]))
+  f.route(TASK, () => sse([["error", { code: 4011, message: "access_rejected [U002]" }]]))
+  const send = await plugin()
+  const res = await send({ model: "glm-5", messages: [{ role: "user", content: "hi" }] })
+  expect(res.status).toBe(429)
+  expect(res.headers.get("retry-after")).toBe("1800")
+  const said = (await res.json()).error.message
+  expect(said).toContain("access_rejected [U002] (code 4011)")
+  expect(said).toContain("don't come from its own app")
+  expect(said).toContain("isn't a rate limit")
+})
+
 test("the task answering 200 with a JSON error is a refusal, not an empty answer", async () => {
   f = fakeTrae()
   f.route(CHAT, () => sse([["error", { code: 4011, message: "limited" }]]))

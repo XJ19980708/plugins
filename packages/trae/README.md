@@ -643,6 +643,13 @@ consumer gateway's, whose lowercase ids the console answers `4001 param
 invalid` to, so before 0.2.93-credits.9 the fallback went out under the
 consumer's spelling and failed.
 
+0.2.97-credits.11 moves the fork's base to upstream 0.2.97: the
+0.2.94–0.2.96 fixes 0.2.93-credits.10 already carried, plus 0.2.97's
+answer for a 4011 that says `access_rejected` (plugins#2998): a 429 with
+`Retry-After: 1800` saying Trae CN refuses requests that don't come from
+its own app, that it isn't a rate limit, and that signing in again or
+another account didn't help.
+
 A host still on 0.2.82 or older answers the same 4011: it needs this
 release or newer. Magpie holds a plugin's automatic update while requests
 keep going through the plugins (up to 12 hours); Update on the Plugins page
