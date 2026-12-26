@@ -5,7 +5,7 @@ import "./nonet.mjs"
 import { afterEach, expect, test } from "bun:test"
 import { TraeCNAuthPlugin, _internal } from "./index.mjs"
 import { fakeTrae, json, signedIn, sse } from "./fake.mjs"
-import { flatten, seal, toolNote, toolsOf, unseal, v3Body, v3Parts, V3_PATH } from "./agentv3.mjs"
+import { flatten, seal, toolsOf, unseal, v3Body, v3Parts, V3_PATH } from "./agentv3.mjs"
 
 let f
 afterEach(() => f?.close())
@@ -17,7 +17,7 @@ const WEATHER = [{ type: "function", function: { name: "weather", description: "
 async function* events(list) {
   for (const [event, data] of list) yield { event, data }
 }
-const helpers = { tokensOf: _internal.tokensOf ?? ((u) => u), callId: () => "call_new" }
+const helpers = { tokensOf: _internal.tokensOf ?? ((u) => u), callId: () => "call_new", TextTools: _internal.TextTools }
 async function read(list, tools = []) {
   const out = []
   for await (const p of v3Parts(events(list), tools, helpers)) out.push(p)
@@ -100,15 +100,17 @@ test("v3Body asks the base model as a SOLO task, the tools as the client's MCP s
   expect(b.user_id).toBe("u-1")
   expect(b.device_id).toBe("123456789012345")
   expect(b.extra).toEqual({ auth_token: "jwt", user_scope: "marscode" })
-  // the tools there are close the prompt (tasktool.test.mjs)
-  const prompt = "User: hi\n\n" + toolNote(["weather"])
+  // the system's words lead the prompt, no tool note after them
+  // (plugins#2956, #3011; tasktool.test.mjs)
+  const prompt = "rules\n\nUser: hi"
   expect(JSON.parse(b.query)).toEqual([{ type: "text", data: { content: prompt } }])
   expect(b.user_input.messages).toEqual([{ type: "text", text_content: prompt }])
   // a map: a list here is a 400
   expect(b.mcp_tool_name).toEqual({ client: ["weather"] })
   expect(b.mcp_tool_list[0].server_name).toBe("client")
-  expect(b.mcp_tool_list[0].tools[0]).toEqual({ name: "weather", full_label: "client_weather", description: "the weather", input_schema: JSON.stringify(WEATHER[0].function.parameters) })
-  expect(b.raw_rules).toEqual([{ file_path: "SYSTEM_INSTRUCTIONS.md", content: "rules", rule_type: "always_apply" }])
+  // a declared tool keeps its own label; only Trae's dispatch names get client_
+  expect(b.mcp_tool_list[0].tools[0]).toEqual({ name: "weather", full_label: "weather", description: "the weather", input_schema: JSON.stringify(WEATHER[0].function.parameters) })
+  expect(b.raw_rules).toEqual([])
   expect(b.reasoning_effort_level).toBe("high")
   const vars = JSON.parse(b.render_context.variables)
   expect(vars.custom_agent_prompt).toBe("rules")
@@ -187,6 +189,63 @@ test("v3Parts: run_mcp's calls unwrapped, their pieces put together, in order", 
     ["c4", "web_search", { query: "x" }],
   ])
   expect(out.at(-1)).toEqual({ finish: "tool_calls" })
+})
+
+test("toolsOf: a declared tool keeps its own label, only Trae's dispatch names get client_ (plugins#2956)", () => {
+  const AGENT = { type: "function", function: { name: "Agent", description: "an agent", parameters: { type: "object", properties: { prompt: { type: "string" } }, required: ["prompt"] } } }
+  const t = toolsOf({ tools: [WEATHER[0], AGENT] })
+  expect(t.list[0].tools.map((x) => [x.name, x.full_label])).toEqual([["weather", "weather"], ["Agent", "client_Agent"]])
+  expect(t.names).toEqual({ client: ["weather", "Agent"] })
+})
+
+// Trae's own agent loop runs in the same stream: a sub-agent's events, the
+// discovery step's reasoning and its calls are not the client's turn
+// (plugins#2965, #2966). The reading is trae2api-hub's _visible_events.
+test("v3Parts: Trae's own agent loop stays out of the answer (plugins#2965, #2966)", async () => {
+  const sub = (event, data) => [event, { ...data, parent_agent_run_id: "run-sub" }]
+  const history = (role, names = []) => ["history", { history_data: JSON.stringify({ messages: { raw_messages: [{ role, tool_calls: names.map((name) => ({ function_call: { name } })) }] } }) }]
+  const out = await read([
+    ["task_created", { task_id: "t" }],
+    sub("thought", { thought: "a sub-agent's words" }),
+    sub("tool_call", { toolcall_id: "s1", tool_name: "weather", arguments: '{"city":"Sub"}' }),
+    history("user"),
+    ["thought", { reasoning_content: "discovery reasoning", thought: "searching tools" }],
+    history("assistant", ["ToolSearch"]),
+    history("tool"),
+    ["thought", { reasoning_content: "loader reasoning", thought: "loading tools" }],
+    history("assistant", ["DeferExecuteTool"]),
+    ["thought", { thought: "real answer" }],
+    // a call Trae's cloud runs itself, its loop's own, and one for another server
+    ["tool_call", { toolcall_id: "c1", tool_name: "web_search", arguments: "{}", require_local_execution: false }],
+    ["tool_call", { toolcall_id: "c2", tool_name: "ToolSearch", arguments: '{"query":"x"}' }],
+    ["tool_call", { toolcall_id: "c3", tool_name: "run_mcp", arguments: JSON.stringify({ server_name: "trae", tool_name: "weather", args: { city: "Other" } }) }],
+    // the client's own
+    ["tool_call", { toolcall_id: "c4", tool_name: "run_mcp", arguments: JSON.stringify({ server_name: "client", tool_name: "weather", args: { city: "Rome" } }) }],
+    ["turn_completion", { task_completion: true }],
+  ], WEATHER)
+  expect(out.filter((p) => p.reasoning)).toEqual([])
+  expect(out.filter((p) => p.text).map((p) => p.text).join("")).toBe("loading toolsreal answer")
+  expect(out.filter((p) => p.call).map((p) => p.call)).toEqual([{ id: "c4", name: "weather", arguments: JSON.stringify({ city: "Rome" }) }])
+  expect(out.at(-1)).toEqual({ finish: "tool_calls" })
+})
+
+test("v3Parts: a call written as the answer's text is read as a call, and stays text in a code fence (plugins#2962)", async () => {
+  const call = 'Let me check.\n<function_calls><invoke name="weather"><parameter name="city">Rome</parameter></invoke></function_calls>'
+  const out = await read([
+    ["task_created", { task_id: "t" }],
+    ["thought", { thought: call }],
+    ["turn_completion", { task_completion: true }],
+  ], WEATHER)
+  expect(out.filter((p) => p.call).map((p) => p.call)).toEqual([{ id: "call_new", name: "weather", arguments: JSON.stringify({ city: "Rome" }) }])
+  expect(out.at(-1)).toEqual({ finish: "tool_calls" })
+  const shown = await read([
+    ["task_created", { task_id: "t" }],
+    ["thought", { thought: "```\n" + call + "\n```" }],
+    ["turn_completion", { task_completion: true }],
+  ], WEATHER)
+  expect(shown.filter((p) => p.call)).toEqual([])
+  expect(shown.filter((p) => p.text).map((p) => p.text).join("")).toContain("<invoke name=\"weather\">")
+  expect(shown.at(-1)).toEqual({ finish: "stop" })
 })
 
 test("v3Parts: the task's error, an empty turn and a stream cut before its end are errors", async () => {

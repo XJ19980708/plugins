@@ -651,21 +651,42 @@ is a user-asked update and is never held (plugins#2905).
 The task's body is sealed as the client seals it: AES-256-GCM under the
 client's key with its first 8 bytes XORed with a random salt (sent hex as
 `X-Request-Pin`), the request time in seconds (`X-Requested-At`) as the
-additional data. The conversation goes as one prompt, the system's words as
-an always-applied rule, the tools as an MCP server named `client`; a call
-comes back as `run_mcp` and is unwrapped to the tool the model called.
+additional data. The conversation goes as one prompt, the system's words
+leading it, the tools as an MCP server named `client`; a call comes back as
+`run_mcp` and is unwrapped to the tool the model called. Up to 0.2.96 the
+system's words went as an always-applied rule (`raw_rules`), which Trae
+drops when it is long (70,000 characters arrived, 90,000 didn't), so a
+coding agent's system prompt never reached the model (plugins#3011);
+0.2.93-credits.10 puts them at the top of the prompt, as 0.2.96 does.
 The task is an agent of Trae's own, whose prompt teaches the model Trae's
 built-in tools as well, so a model may call one that the agent asking never
 declared: `Task`, again and again, where DeepSeek Harness has `subagent`
-(0.2.89). So a prompt with tools ends with a note naming them, the same for the
-same tools, after any failed call the conversation already holds. And a call to
-an undeclared name is read back as the declared tool it plainly is: the one
-whose name differs only in case or punctuation, if it takes the very same
-arguments (`Read` for `read`), or for `Task` the one tool that starts an agent
-knowing only its prompt (never a fork, and neither when there are two), `query`
-going to `prompt`. Trae's own agent type and reply language are left out where
-the tool has no place for them. Any other call, or one missing something the
-tool requires, goes on as the model made it.
+(0.2.89). A call to an undeclared name is read back as the declared tool it
+plainly is: the one whose name differs only in case or punctuation, if it
+takes the very same arguments (`Read` for `read`), or for `Task` the one
+tool that starts an agent knowing only its prompt (never a fork, and neither
+when there are two), `query` going to `prompt`. Trae's own agent type and
+reply language are left out where the tool has no place for them. Any other
+call, or one missing something the tool requires, goes on as the model made
+it.
+
+Up to 0.2.93 a prompt with tools also ended with a note naming them and
+telling the model to call one through `run_mcp`. Models read it as part of
+the conversation and repeated it in their reasoning, and it contradicted a
+client whose own prompt says to call its tools directly: DeepSeek Harness
+in PTC mode kept making calls Trae refused, until the turn failed with
+`consecutive invalid tool call 5 times` (plugins#2956).
+0.2.93-credits.10 sends no such note, as 0.2.94 doesn't. A declared tool is
+labelled with its own name (`full_label`); only a tool named as one of
+Trae's own loop tools (`ToolSearch`, `DeferExecuteTool`, `Agent`,
+`SendMessage`, `new_context`) gets a `client_` prefix, so the model calls
+the name the prompt and history give. And the task's answer is the
+client's own turn only (plugins#2965, #2966): events of a sub-agent
+(`parent_agent_run_id`), the `ToolSearch` / `DeferExecuteTool` discovery
+steps and tools Trae's cloud runs itself (`require_local_execution` false)
+are kept out, and a call written as the answer's text is read like the
+chat's (plugins#2962). The reading is ported from trae2api-hub (MIT, see
+THIRD_PARTY_NOTICES.md).
 Trae Global and enterprise seats don't use it (a Trae CN seat under
 Credits first chats on the consumer gateway, and its 4011 asks the task
 like a personal account's; the task is not used when Credits first is off).

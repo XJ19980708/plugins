@@ -68,7 +68,7 @@ const AS_SUBAGENT = { description: "Find the callers", prompt: "List every calle
 
 const end = ["turn_completion", { task_completion: true }]
 const native = (name, args, id = "c1") => ["tool_call", { toolcall_id: id, tool_name: name, arguments: JSON.stringify(args) }]
-const helpers = { tokensOf: _internal.tokensOf, callId: () => "call_new" }
+const helpers = { tokensOf: _internal.tokensOf, callId: () => "call_new", TextTools: _internal.TextTools }
 async function called(tools, name, args, more) {
   const out = []
   const events = async function* () {
@@ -200,25 +200,25 @@ const prompts = (req) => {
   expect(new Set(all).size).toBe(1)
   return all[0]
 }
-const noteOf = (p) => p.slice(p.lastIndexOf("\n\nAvailable tools: ") + 2)
-
-test("the prompt ends with the tools there are, only when there are any", () => {
+test("the prompt is the system's words and the conversation, with no tool note (plugins#2956, #3011)", () => {
   const messages = [{ role: "system", content: "rules" }, { role: "user", content: "hi" }]
   const p = prompts({ messages, tools: DSH })
-  expect(p.startsWith("User: hi\n\nAvailable tools: bash, ")).toBe(true)
-  expect(noteOf(p).split("\n")[0]).toBe("Available tools: " + DSH.map((t) => t.function.name).join(", ") + ".")
-  expect(noteOf(p)).toContain("run_mcp")
-  expect(noteOf(p)).not.toMatch(/magpie|trae/i)
-  // the system's words as they were
+  expect(p).toBe("rules\n\nUser: hi")
+  expect(p).not.toContain("Available tools")
+  // the system's words ride in the prompt: raw_rules past its limit are dropped
   const b = v3Body({ model: "m", messages, tools: DSH }, account, "m")
-  expect(b.raw_rules[0].content).toBe("rules")
-  expect(prompts({ messages })).toBe("User: hi")
-  expect(prompts({ messages, tools: [] })).toBe("User: hi")
-  expect(prompts({ messages, tools: DSH, tool_choice: "none" })).toBe("User: hi")
-  expect(noteOf(prompts({ messages, tools: DSH, tool_choice: { type: "function", function: { name: "read" } } }))).toStartWith("Available tools: read.\n")
+  expect(b.raw_rules).toEqual([])
+  expect(JSON.parse(b.render_context.variables).custom_agent_prompt).toBe("rules")
+  // the tools still go as the MCP server "client"; a named one only that one
+  expect(b.mcp_tool_name).toEqual({ client: DSH.map((t) => t.function.name) })
+  const named = v3Body({ model: "m", messages, tools: DSH, tool_choice: { type: "function", function: { name: "read" } } }, account, "m")
+  expect(named.mcp_tool_name).toEqual({ client: ["read"] })
+  expect(v3Body({ model: "m", messages, tools: DSH, tool_choice: "none" }, account, "m").mcp_tool_name ?? {}).toEqual({})
+  expect(prompts({ messages: [{ role: "user", content: "hi" }], tools: DSH })).toBe("User: hi")
+  expect(prompts({ messages, tools: [] })).toBe("rules\n\nUser: hi")
 })
 
-test("a conversation with failed Task calls keeps them, the tools said after them, the same each turn", () => {
+test("a conversation with failed Task calls keeps them, the same each turn, no tool note after them", () => {
   // the reporter's, from before: Task called, refused, called again
   const refused = 'Error: unknown tool "Task"'
   const failed = (id) => [
@@ -228,14 +228,13 @@ test("a conversation with failed Task calls keeps them, the tools said after the
   const before = [{ role: "user", content: "use a subagent" }, ...failed("c1"), ...failed("c2")]
   const first = prompts({ messages: before, tools: DSH })
   for (const id of ["c1", "c2"]) expect(first).toContain(`[Assistant called tool Task (call_id=${id}) with arguments: ${JSON.stringify(TASK_ARGS)}]\n\nTool result (call_id=${id}, name=Task):\n${refused}`)
-  expect(first.lastIndexOf("Available tools: ")).toBeGreaterThan(first.lastIndexOf(refused))
-  expect(first.endsWith(noteOf(first))).toBe(true)
-  // the next turn: the call made as subagent is shown as subagent, and
-  // all but the closing lines is what was sent before
+  expect(first).not.toContain("Available tools")
+  expect(first.endsWith(`Tool result (call_id=c2, name=Task):\n${refused}`)).toBe(true)
+  // the next turn: the call made as subagent is shown as subagent, and what
+  // was sent before is what leads it
   const after = prompts({ messages: [...before, { role: "assistant", content: null, tool_calls: [{ id: "c3", type: "function", function: { name: "subagent", arguments: JSON.stringify(AS_SUBAGENT) } }] }, { role: "tool", tool_call_id: "c3", content: "started subagent agent-1" }], tools: DSH })
   expect(after).toContain("[Assistant called tool subagent (call_id=c3)")
-  expect(noteOf(after)).toBe(noteOf(first))
-  expect(after.startsWith(first.slice(0, -noteOf(first).length))).toBe(true)
+  expect(after.startsWith(first + "\n\n")).toBe(true)
 })
 
 // the plugin on Trae CN with llm_utils_chat answering 4011, the way the
@@ -274,7 +273,11 @@ test("through the plugin, streamed and whole: dsh gets a subagent call, and the 
   expect(streamed(await stream.text())).toEqual(want)
   const asked = f.seen.filter((r) => r.path === V3_PATH).map((r) => JSON.parse(unseal(r.text, r.headers.get("x-request-pin"), r.headers.get("x-requested-at"))))
   expect(asked).toHaveLength(2)
-  for (const b of asked) expect(JSON.parse(b.render_context.variables).input).toContain("\n\nAvailable tools: bash, ")
+  for (const b of asked) {
+    const input = JSON.parse(b.render_context.variables).input
+    expect(input).toBe("User: use a subagent")
+    expect(input).not.toContain("Available tools")
+  }
 })
 
 test("through the plugin: a request with no subagent tool, or one that holds it back, gets the call as made", async () => {
