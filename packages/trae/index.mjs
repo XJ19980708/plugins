@@ -5562,14 +5562,14 @@ const makePlugin = (site) => async ({ client, magpie } = {}) => {
   // resolves to that record — not to the models — so a caller that joins a
   // read in flight sees the same outcome the read settled on, an expiry
   // included, rather than the bare null a failed read answers.
-  const runRead = (a, who) => {
+  const runRead = (a, who, host = hostOf(a)) => {
     const rec = { at: Date.now(), p: null, done: undefined, expired: null, failed: null }
     // the record goes in BEFORE the read starts, so a caller arriving during it
     // finds `rec.p` and joins; `p` resolves to this same record
     readAt.set(who, rec)
     const body = (async () => {
       try {
-        const models = await liveModels(a)
+        const models = await liveModels(a, host)
         if (models?.length) lastGood.set(who, models)
         return models
       } catch (e) {
@@ -6235,8 +6235,8 @@ const makePlugin = (site) => async ({ client, magpie } = {}) => {
   // entry: the one-at-a-time lists are asked then, as for no batch at all
   // (plugins#1928).
   // client names another client than the site's own (site.ideClient).
-  const batchLists = async (a, client = null) => {
-    const r = await post(a, hostOf(a) + "/api/ide/v1/batch_get_detail_param", {
+  const batchLists = async (a, client = null, host = hostOf(a)) => {
+    const r = await post(a, host + "/api/ide/v1/batch_get_detail_param", {
       functions: site.functions, agent_type: "", current_config_info: { config_name: "", is_custom_model: false },
       mode_type: 0, access_type: 0, ab_force_vids: "", ab_autotest_advanced_mode: 0, show_custom_model: true,
     }, client)
@@ -6254,8 +6254,8 @@ const makePlugin = (site) => async ({ client, magpie } = {}) => {
   }
 
   // listOf is one function's model list, as the IDE asks for it
-  const listOf = async (a, fn) => {
-    const r = await post(a, hostOf(a) + "/api/ide/v1/get_detail_param", {
+  const listOf = async (a, fn, host = hostOf(a)) => {
+    const r = await post(a, host + "/api/ide/v1/get_detail_param", {
       function: fn, config_names: null, need_prompt: false, current_config_info: null, poly_prompt: true, mode_type: null, agent_type: null,
     })
     if (r.status === 401 || lapsedCode(errorOf(r.v).code, site)) throw new Expired(`${site.realm}'s sign-in has expired; sign in again`)
@@ -6289,11 +6289,11 @@ const makePlugin = (site) => async ({ client, magpie } = {}) => {
   // Such a model is asked as the IDE (clientOf). That ask failing, or
   // giving nothing, costs only those models. An enterprise seat's console
   // was not measured, so a seat asks as before.
-  const liveModels = async (a) => {
+  const liveModels = async (a, host = hostOf(a)) => {
     let lists = null
     let why = null
-    const mine = batchLists(a)
-    const ide = site.ideClient && !isEnterprise(a, site) ? batchLists(a, site.ideClient).catch(() => null) : Promise.resolve(null)
+    const mine = batchLists(a, null, host)
+    const ide = site.ideClient && !isEnterprise(a, site) ? batchLists(a, site.ideClient, host).catch(() => null) : Promise.resolve(null)
     try {
       lists = await mine
     } catch (e) {
@@ -6301,7 +6301,7 @@ const makePlugin = (site) => async ({ client, magpie } = {}) => {
       why = e
     }
     if (!lists) {
-      const got = await Promise.allSettled(site.functions.map((fn) => listOf(a, fn)))
+      const got = await Promise.allSettled(site.functions.map((fn) => listOf(a, fn, host)))
       const expired = got.find((g) => g.status === "rejected" && g.reason instanceof Expired)
       if (expired) throw expired.reason
       if (got.every((g) => g.status === "rejected")) throw got[0].reason
@@ -6436,7 +6436,7 @@ const makePlugin = (site) => async ({ client, magpie } = {}) => {
     // asking — the catalog read a host makes counts as that read too
     const models = [...out.values()].map((x) => x.m)
     const who = accountWho(a) || String(site.id)
-    mapsHost = hostOf(a)
+    mapsHost = host
     mapsWho = who
     mapsIds = new Set(out.keys())
     const at = readAt.get(who)
@@ -6461,14 +6461,14 @@ const makePlugin = (site) => async ({ client, magpie } = {}) => {
     for (const id of mapsIds) if (id.toLowerCase() === low) return id
     return null
   }
-  const consoleSpellingOf = async (a, who, asked) => {
+  const consoleSpellingOf = async (a, who, asked, host = hostOf(a)) => {
     // who as liveModels keys the maps: an account's uid, its name, or the realm
     // (an enterprise seat's sign-in often carries neither uid nor name)
     const owner = who || String(site.id)
     // another account's read from the consumer gateway can have filled the
     // maps since: read this account's console list again before mapping
-    if (!(onConsole(hostOf(a)) && mapsHost === site.hosts.console && mapsWho === owner)) await runRead(a, owner)
-    if (!(onConsole(hostOf(a)) && mapsHost === site.hosts.console && mapsWho === owner)) return null
+    if (!(onConsole(host) && mapsHost === site.hosts.console && mapsWho === owner)) await runRead(a, owner, host)
+    if (!(onConsole(host) && mapsHost === site.hosts.console && mapsWho === owner)) return null
     return consoleSpelling(asked)
   }
 
@@ -6712,7 +6712,7 @@ const makePlugin = (site) => async ({ client, magpie } = {}) => {
               askReq = id !== askedModel ? { ...req, model: id } : req
             }
             if (onSeatConsole()) {
-              const consoleId = await consoleSpellingOf(a, who, askedModel)
+              const consoleId = await consoleSpellingOf(a, who, askedModel, hostNow())
               if (consoleId) aimAtConsole(consoleId)
             }
             // the answer's own signal: the caller's abort (a cancelled
@@ -6889,7 +6889,7 @@ const makePlugin = (site) => async ({ client, magpie } = {}) => {
               for (let round = 0; round < 2; round++) {
               const host = hostNow()
               if (onSeatConsole()) {
-                const consoleId = await consoleSpellingOf(a, who, askedModel)
+                const consoleId = await consoleSpellingOf(a, who, askedModel, hostNow())
                 if (consoleId) aimAtConsole(consoleId)
               }
               let refused = false

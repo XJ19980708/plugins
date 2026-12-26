@@ -368,6 +368,51 @@ test("Credits first falls back to the console for one turn the agent task refuse
   expect(saved).toEqual([])
 })
 
+test("Credits first asks the console under its own spelling when a task refusal for size falls back for that one turn (1214)", async () => {
+  const { saved, client } = consoleApart()
+  const modelEntry = (id) => ({
+    config_name: id, usage: "chat_completion", config_source: 1, is_preset: true, status: true,
+    display_config: { display_name: "DeepSeek-V4.1-Flash-1214" },
+    model_detail_list: [{ model_name: id + "__dev", max_tokens: 32768 }, { model_name: id + "__max", max_tokens: 32768 }],
+    context_window_tokens: { dev: 200000, max: 400000 },
+  })
+  f.route("POST /api/ide/v1/batch_get_detail_param", () => json({ function_configs: [{ function: "chat_v3", config_info_list: [modelEntry("deepseek-v4.1-flash-1214")] }] }))
+  f.route("POST /console/api/ide/v1/batch_get_detail_param", () => json({ function_configs: [{ function: "chat_v3", config_info_list: [modelEntry("DeepSeek-V4.1-Flash-1214")] }] }))
+  const asked = []
+  f.route("POST /console/api/agent/v3/llm_utils_chat", (r) => {
+    asked.push(r.json)
+    // the console answers 4001 param invalid to the consumer's lowercase spelling
+    return r.json?.config_name === "DeepSeek-V4.1-Flash-1214" ? ok() : json({ code: 4001, message: "param invalid" }, 400)
+  })
+  f.route("POST /api/agent/v3/llm_utils_chat", () => json({ code: 4011, message: "access_rejected [U002]" }, 403))
+  let tasks = 0
+  f.route("POST /api/agent/v3/create_agent_task", () =>
+    ++tasks === 1
+      ? json({ code: 4011, message: "access_rejected [U001]" }, 403)
+      : sse([["thought", { thought: "via task" }], ["turn_completion", { task_completion: true }]]))
+  const hooks = await TraeCNAuthPlugin({ client, magpie: optionWith(true) })
+  const auth = signedIn({ uid: "", name: undefined, api: ENT, host: ENT })
+  const ms = await hooks.provider.models({ models: {} }, { auth })
+  expect(Object.keys(ms).sort()).toEqual(["deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214-max"])
+  const opts = await hooks.auth.loader(async () => auth)
+  const go = () => opts.fetch(opts.baseURL + "/chat/completions", { method: "POST", body: JSON.stringify({ model: "deepseek-v4.1-flash-1214-max", messages: [{ role: "user", content: "hi" }] }) })
+  const res = await go()
+  expect(res.status).toBe(200)
+  expect(await res.text()).toContain("ok")
+  expect(asked).toHaveLength(1)
+  expect(asked[0].config_name).toBe("DeepSeek-V4.1-Flash-1214")
+  expect(asked[0].model_name).toBe("DeepSeek-V4.1-Flash-1214__max")
+  expect(chats()).toEqual(["/api/agent/v3/llm_utils_chat", "/console/api/agent/v3/llm_utils_chat"])
+  expect(saved).toEqual([])
+  // the next turn asks the task again and spends credits, not the console
+  f.seen.length = 0
+  const again = await go()
+  expect(again.status).toBe(200)
+  expect(await again.text()).toContain("via task")
+  expect(asked).toHaveLength(1)
+  expect(saved).toEqual([])
+})
+
 test("Credits first rotates the conversation_id when the console ends on a stuck 4011", async () => {
   const { client } = consoleApart()
   f.route("POST /api/agent/v3/llm_utils_chat", () => json({ code: 4011, message: "access_rejected [U002]" }, 403))

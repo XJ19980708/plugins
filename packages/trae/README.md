@@ -637,6 +637,12 @@ the run to the console seat pool, spending no credits. 0.2.93-credits.8
 falls back to the console for that one request only; the next request asks
 the task first again, and the account is not marked refused.
 
+That one-request fallback reads the console's model list through the
+console itself (0.2.93-credits.9): the account's cached list is the
+consumer gateway's, whose lowercase ids the console answers `4001 param
+invalid` to, so before 0.2.93-credits.9 the fallback went out under the
+consumer's spelling and failed.
+
 A host still on 0.2.82 or older answers the same 4011: it needs this
 release or newer. Magpie holds a plugin's automatic update while requests
 keep going through the plugins (up to 12 hours); Update on the Plugins page
