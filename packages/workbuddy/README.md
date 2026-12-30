@@ -45,7 +45,11 @@ The package exports `WorkBuddyAuthPlugin` (`workbuddy`) and
   renewed with WorkBuddy before it is added, as a browser sign-in is, so
   the app or tool the file came from is signed out of that account. An
   encrypted file (WorkBuddy 5.6 and later) and the other build's sign-in
-  are refused with why.
+  are refused with why. When a file contains a provider map keyed by
+  `workbuddy` and `workbuddy-ai`, import reads only the selected build's
+  entries, including numbered copies such as `workbuddy-1`. A sign-in that
+  names its own domain goes by that instead, and one of the other build is
+  refused before renewal.
 
 A browser sign-in is kept as an OpenCode `oauth` auth: the access and
 refresh tokens, their expiry, the user id and the domain; desktop's as a
@@ -132,6 +136,15 @@ and chats go there. Tencent's own iOA host
 WorkBuddy's `product.ioa.json`. Before 0.2.32 every account was sent to
 the build's own endpoint. A self-hosted enterprise's host isn't known to
 the plugin and isn't routed.
+
+Such an enterprise's account signs in with **WorkBuddy enterprise account
+(browser)**, which asks for the enterprise's address
+(`acme.sso.copilot.tencent.com`) and then signs in there; the usual browser
+sign-in goes to WorkBuddy's public site, which has no place to name it. The
+account is named by its `displayName`, as WorkBuddy's client names one,
+since the nickname may be a login name such as `admin`. Its credits are
+read from `/billing/meter/get-enterprise-user-usage` where the enterprise
+answers 404 to the personal summary.
 
 An enterprise's own models (`custom:<name>|<name>`) are listed after the
 plan's, as WorkBuddy's own client lists them, with their context, output,

@@ -2,7 +2,7 @@
 
 [English](README.en.md) · **简体中文**
 
-> **本地定制版 `0.2.109-credits.1`**：基于上游 `0.2.109`，保留 `credits_first` 积分优先开关（开启时企业席位先走消费者网关扣 Credits，计费主机全函数 `5900000` 才回落控制台 v5；关闭时沿用上游 0.2.104+ 的 `seatVia` / 控制台 v3 回落与 403 防误报）。英文原版见 [README.en.md](README.en.md)。
+> **本地定制版 `0.2.111-credits.1`**：基于上游 `0.2.111`，保留 `credits_first` 积分优先开关（开启时企业席位先走消费者网关扣 Credits，计费主机全函数 `5900000` 才回落控制台 v5；关闭时沿用上游 0.2.104+ 的 `seatVia` / 控制台 v3 回落与 403 防误报）。英文原版见 [README.en.md](README.en.md)。
 
 两个 provider，一个包：**Trae CN**（trae.cn，字节跳动的 AI IDE，provider id 为 `trae-cn`）与 **Trae Global**（trae.ai，国际版部署，provider id 为 `trae-global`）。各自用自己的 Trae 账号登录，方式与 IDE 一样，并发出自己的模型请求。免费档同样可用。
 
@@ -246,12 +246,11 @@ magpie 的用量卡显示账号的套餐与额度，来自该区服计费的那�
 **Trae CN 的企业（SaaS）账号** —— Trae 的企业控制台，用人民币计费，而不是消费者页面计数的 credits。控制台的回调把它的 host 写成裸的（`console.enterprise.trae.cn`）；自 0.2.54 起按 https 读取，没有指明可用 host 的企业登录保留它的控制台。在此之前没有 host 的席位（其 token 的 scope 为 `saas`，在顶层，或自 0.2.55 起在 `data` 下）不需重新登录就按其控制台读取（plugins#1516）：
 
 - **来源：** `console.enterprise.trae.cn/trae/gtm/tob/api/v1/config/get_personal_quota` 取额度，`…/get_user_model_usage` 取花费，两者都是空 body 的 POST；`…/get_personal_core_data` 取该周期的 `ResetTime`，以及按量付费额度是真实额度时的 `PayAsYouGoUsed`；credits 行则用上面的消费者 credits 页面。
-- **加总什么：** 席位池（`seat_pool_currency_quota`，人民币；控制台的按量付费哨兵值表示无上限），加上各模型自己的 `total_cost_currency` 之和 —— 控制台不给自己算总数。低于该哨兵值的 `paygo_currency_quota` 是第二个额度（core 页面的 `PayAsYouGoTotal` 保持 0，不是上限）；它已花掉的是 `PayAsYouGoUsed`。控制台对空 body 的回答是当前周期的花费，也就是席位池重置所依据的；真实账号的和与它的用量页一致。只计账号自己的席位：管理员的回答带着租户里的每个席位。
-- **显示什么：** 一个 Seat Usage 窗口，`¥已用 / ¥总量` 及占比，按控制台说的周期重置；当按量付费额度是真实额度时，再给一个 Pay-as-you-go 窗口；然后是被标为 `aside` 的消费者页面额度的 Credits 窗口。花费页面失败时 seat 行显示 `? / ¥总量`，而不是读起来像什么都没花；core 页面没给出的按量付费数字同样显示 `? / ¥总量`。
+- **加总什么：** 席位池（`seat_pool_currency_quota`，人民币；控制台的按量付费哨兵值表示无上限），加上各模型自己的 `total_cost_currency` 之和 —— 控制台不给自己算总数。低于该哨兵值的 `paygo_currency_quota` 是第二个额度（core 页面的 `PayAsYouGoTotal` 保持 0，不是上限）；它已花掉的是 `PayAsYouGoUsed`；池子停在哨兵值却有真实 `PayAsYouGoUsed` 时仍是真实花钱（12-29 实测某席位请求烧掉 ¥268.36 按量付费），自 0.2.111 起它单列一行。控制台对空 body 的回答是当前周期的花费，也就是席位池重置所依据的；真实账号的和与它的用量页一致。只计账号自己的席位：管理员的回答带着租户里的每个席位。
+- **显示什么：** 一个 Seat Usage 窗口，`¥已用 / ¥总量` 及占比，按控制台说的周期重置；当按量付费额度是真实额度时，再给一个 Pay-as-you-go 窗口（额度及占比）；池子为哨兵值但正在按量付费时只显示花费；然后是被标为 `aside` 的消费者页面额度的 Credits 窗口。花费页面失败时 seat 行显示 `? / ¥总量`，而不是读起来像什么都没花；core 页面没给出的按量付费数字同样显示 `? / ¥总量`。
 - **哪些账号：** 登录把 `console.enterprise.trae.cn` 指明为账号 host 的。个人账号，以及用量页面什么都答不出的账号，按以前读取。
 - **为什么两个都读：** 消费者页面也对一个企业账号作答，给出一个经实测真实调用不碰的 credits 额度 —— 经 magpie 的两次调用让控制台花费各移动了 ￥0.0002，而 credits 停在 4700 中的 4.4。席位池才是一个请求实际花的，所以 credits 行是 `aside`：magpie 显示它但不据它路由。credits 是否是席位池耗尽后的后备，尚不清楚 —— 没有账号花完过自己的池子。credits 页面或周期页失败时，席位池仍然保留。
 - **积分优先（Trae CN provider 上的一个选项）：** 打开后，标准的企业控制台席位把模型请求发往消费者网关（`trae-api-cn.mchost.guru`）—— 与拒绝聊天（4245）的控制台已回落到的同一个 host —— 它花登录自身的 Credits。用量仍读取控制台的 Seat Usage 作展示，但标记为 `aside`，Credits 窗口变成 magpie 据以路由的那个。若 credits 页面没有指明额度，该账号是一个错误，而不是回落到席位池。企业自定义模型 host 不受影响，企业专属模型可能不会在消费者网关上列出。消费者网关回答 4011 时，先问 agent task（与个人账号一样）；若 task 也以 4011 结束，则轮换会话并再问 task 一次，之后席位才在这一轮回落到控制台席位池。在该回落中发送控制台的模型拼写：控制台用另一种大小写列出同一个 config_name（`deepseek-v4.1-flash-1214` → `DeepSeek-V4.1-Flash-1214`，`Doubao-Seed-2.1-Pro` → `Doubao-Seed-2.1-pro`），对消费者网关的拼写回 4001 param invalid，magpie 把它显示为 502。控制台根本不列的消费者模型没有后备。默认关闭：席位继续使用控制台和席位池。
-
 **Trae Global** —— 美元计费的权益：
 
 - **来源：** `POST api-sg-central.trae.ai/trae/api/v1/pay/user_current_entitlement_list`（US 账号问 `api-us-east.trae.ai`）。
@@ -262,9 +261,8 @@ magpie 的用量卡显示账号的套餐与额度，来自该区服计费的那�
 
 - **来源：** `console.enterprise.trae.ai/trae/gtm/tob/api/v1/config/get_personal_quota` 取额度，`…/get_user_model_usage` 取花费，`…/get_personal_core_data` 取周期 —— 都是空 body 的 POST，与 Trae CN 控制台的三个页面相同。
 - **加总什么：** 席位池（`seat_pool_currency_quota`；控制台的按量付费哨兵值表示无上限）加各模型自己的 `total_cost_currency` 之和。
-- **显示什么：** 一个 Seat Usage 窗口，`$已用 / $总量` 及占比，按控制台说的周期重置；当按量付费额度是真实额度时再给一个 Pay-as-you-go 窗口，与 Trae CN 一样。国际区服没有消费者 credits 页面，所以没有 credits 行。
+- **显示什么：** 一个 Seat Usage 窗口，`$已用 / $总量` 及占比，按控制台说的周期重置；当按量付费额度是真实额度、或哨兵值下正在花钱时再给一个 Pay-as-you-go 窗口，与 Trae CN 一样。国际区服没有消费者 credits 页面，所以没有 credits 行。
 - **哪些账号：** 登录把 `console.enterprise.trae.ai` 指明为账号 host 的。其他账号按以前读取。
-
 **未验证。** 没有国际企业账号可用来实测，且 `console.enterprise.trae.ai` 对另一个区服的 token 回「请先登录」—— 与它对完全没有 token 的回答一模一样，所以无法知道它是拒绝了 token 还是想要一个自己的控制台会话。路径与字段是照着国际控制台自己的构建读出来的，它像 Trae CN 的控制台一样命名了 `seat_pool_currency_quota`、各模型的 `total_cost_currency` 和 `ResetTime`；这样的账号的控制台到底会不会作答仍不清楚。上面 Trae CN 的路径才是对真实账号跑过的那个。
 
 正因为不清楚，这个控制台不允许标记登录：它的 401 作为读取的错误报告，账号保持登录，而 Trae CN 的控制台（实测接受 IDE 自己的 token）会标记它。否则，一个想要自己会话的控制台会把每个国际企业账号都标记为过期，而重新登录也清不掉。
