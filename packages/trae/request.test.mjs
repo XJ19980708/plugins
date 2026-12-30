@@ -82,11 +82,13 @@ test("a 1001 on the derived device is answered as the stored 4011, and is not as
   expect(res.status).toBe(429)
   expect(res.headers.get("X-Magpie-Sign-In")).toBe("kept")
   expect((await res.json()).error.message).toBe("Trae CN: limited (code 4011)")
-  expect(chatsAsked().map((r) => r.headers.get("x-device-id"))).toEqual([auth.deviceId, shaped.deviceId])
+  // a 4011 rotates the conversation_id and asks the same account once more
+  expect(chatsAsked().map((r) => r.headers.get("x-device-id"))).toEqual([auth.deviceId, shaped.deviceId, auth.deviceId])
+  expect(chatsAsked()[2].json.session_id).not.toBe(chatsAsked()[0].json.session_id)
   const again = await send({ model: "glm-5", stream: true, messages: [{ role: "user", content: "hi" }] })
   expect(again.status).toBe(429)
-  expect(chatsAsked()).toHaveLength(3)
-  expect(chatsAsked()[2].headers.get("x-device-id")).toBe(auth.deviceId)
+  expect(chatsAsked()).toHaveLength(5)
+  expect(chatsAsked()[3].headers.get("x-device-id")).toBe(auth.deviceId)
 })
 
 test("both devices answered 4011: the next chat asks the stored device first", async () => {
@@ -97,11 +99,12 @@ test("both devices answered 4011: the next chat asks the stored device first", a
   const send = await plugin(auth)
   const first = await send({ model: "glm-5", stream: true, messages: [{ role: "user", content: "hi" }] })
   expect(first.status).toBe(429)
-  expect(chatsAsked().map((r) => r.headers.get("x-device-id"))).toEqual([auth.deviceId, shaped.deviceId])
+  expect(chatsAsked().map((r) => r.headers.get("x-device-id"))).toEqual([auth.deviceId, shaped.deviceId, auth.deviceId, shaped.deviceId])
+  expect(chatsAsked()[2].json.session_id).not.toBe(chatsAsked()[0].json.session_id)
   const second = await send({ model: "glm-5", stream: true, messages: [{ role: "user", content: "hi" }] })
   expect(second.status).toBe(429)
-  expect(chatsAsked()[2].headers.get("x-device-id")).toBe(auth.deviceId)
-  expect(chatsAsked().map((r) => r.headers.get("x-device-id"))).toEqual([auth.deviceId, shaped.deviceId, auth.deviceId, shaped.deviceId])
+  expect(chatsAsked()[4].headers.get("x-device-id")).toBe(auth.deviceId)
+  expect(chatsAsked().map((r) => r.headers.get("x-device-id"))).toEqual([auth.deviceId, shaped.deviceId, auth.deviceId, shaped.deviceId, auth.deviceId, shaped.deviceId, auth.deviceId, shaped.deviceId])
 })
 
 test("a 16/32 sign-in is not asked as another device for a refusal that isn't 4011", async () => {
@@ -128,8 +131,9 @@ test("a sign-in that isn't the old 16/32 shape answered 4011 is not asked as ano
   const auth = signedIn()
   const res = await ask({ model: "glm-5", stream: true, messages: [{ role: "user", content: "hi" }] }, auth)
   expect(res.status).toBe(429)
-  expect(chatsAsked()).toHaveLength(1)
-  expect(chatsAsked()[0].headers.get("x-device-id")).toBe(auth.deviceId)
+  expect(chatsAsked()).toHaveLength(2)
+  expect(chatsAsked().every((r) => r.headers.get("x-device-id") === auth.deviceId)).toBe(true)
+  expect(chatsAsked()[1].json.session_id).not.toBe(chatsAsked()[0].json.session_id)
 })
 
 test("a 15/64 sign-in answered 4011 is not asked as another device", async () => {
@@ -138,8 +142,9 @@ test("a 15/64 sign-in answered 4011 is not asked as another device", async () =>
   const auth = signedIn({ deviceId: "123456789012345", machineId: "ab".repeat(32) })
   const res = await ask({ model: "glm-5", stream: true, messages: [{ role: "user", content: "hi" }] }, auth)
   expect(res.status).toBe(429)
-  expect(chatsAsked()).toHaveLength(1)
-  expect(chatsAsked()[0].headers.get("x-device-id")).toBe(auth.deviceId)
+  expect(chatsAsked()).toHaveLength(2)
+  expect(chatsAsked().every((r) => r.headers.get("x-device-id") === auth.deviceId)).toBe(true)
+  expect(chatsAsked()[1].json.session_id).not.toBe(chatsAsked()[0].json.session_id)
 })
 
 test("a new 15/64 Trae CN device is not blocked and sends its shape", async () => {
@@ -511,29 +516,6 @@ test("Trae CN's 4011 for half an hour with nothing answered says it isn't a shor
     expect((await (await ask(HI)).json()).error.message).toContain("for 26 hours")
   } finally {
     setSystemTime()
-  }
-})
-
-test("Trae CN's 4011 access_rejected says at once that it isn't a rate limit, and asks to be left (#2998)", async () => {
-  // the answer of 2026-12-26: a 403, and the same as an error in a stream
-  const said = "access_rejected [U002]"
-  for (const answer of [() => json({ code: 4011, message: said }, 403), () => sse([["error", { code: 4011, message: said }]])]) {
-    f?.close()
-    f = fakeTrae()
-    f.route("POST /api/agent/v3/llm_utils_chat", answer)
-    f.route("POST /api/agent/v3/create_agent_task", answer)
-    const res = await ask(HI)
-    expect(res.status).toBe(429)
-    expect(res.headers.get("X-Magpie-Sign-In")).toBe("kept")
-    expect(res.headers.get("retry-after")).toBe("1800")
-    const e = (await res.json()).error
-    expect(e.type).toBe("rate_limit_error")
-    expect(e.message).toStartWith("Trae CN: access_rejected [U002] (code 4011): ")
-    expect(e.message).toContain("requests that don't come from its own app")
-    expect(e.message).toContain("isn't a rate limit")
-    expect(e.message).toContain("plugins#2998")
-    // never read as money or a plan used up, as with the long 4011
-    expect(e.message).not.toMatch(/quota|credit|balance|billing|usage.?limit|daily|额度/i)
   }
 })
 

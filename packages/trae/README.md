@@ -1,154 +1,51 @@
 # @magpie-community/opencode-trae-auth
 
-Two providers, one package: **Trae CN** (trae.cn, ByteDance's AI IDE, provider
-id `trae-cn`) and **Trae Global** (trae.ai, the international deployment,
-provider id `trae-global`). Each signs in with its own Trae account, the way
-the IDE does, and makes its model requests. The free tier works as well.
+[English](README.en.md) · **简体中文**
 
-The two are separate services — different domains, a different client's
-catalog, barely overlapping model lists — so they are two providers rather
-than a setting. They share one implementation: the request, stream and
-tool-call machinery is the same code, and each realm is a table (hosts,
-client, versions, usage page, fallback models, error codes) in `index.mjs`.
-A fix to that machinery reaches both.
+> **本地定制版 `0.2.109-credits.1`**：基于上游 `0.2.109`，保留 `credits_first` 积分优先开关（开启时企业席位先走消费者网关扣 Credits，计费主机全函数 `5900000` 才回落控制台 v5；关闭时沿用上游 0.2.104+ 的 `seatVia` / 控制台 v3 回落与 403 防误报）。英文原版见 [README.en.md](README.en.md)。
 
-| Provider id | Signs in to | Endpoints |
+两个 provider，一个包：**Trae CN**（trae.cn，字节跳动的 AI IDE，provider id 为 `trae-cn`）与 **Trae Global**（trae.ai，国际版部署，provider id 为 `trae-global`）。各自用自己的 Trae 账号登录，方式与 IDE 一样，并发出自己的模型请求。免费档同样可用。
+
+两者是相互独立的服务 —— 域名不同、客户端编目不同、模型列表几乎不重叠 —— 所以它们是两个 provider 而不是一个设置项。它们共用同一份实现：请求、流式与工具调用机制是同一套代码，每个区服只是一张表（主机、客户端、版本、用量页、回退模型、错误码），位于 `index.mjs`。对这套机制的修复两边都会生效。
+
+| Provider id | 登录到 | 端点 |
 |---|---|---|
-| `trae-cn` | Trae CN (trae.cn) | `api.trae.cn`, `trae-api-cn.mchost.guru` |
-| `trae-global` | Trae international (trae.ai) | `growsg-normal.trae.ai`, `coresg-normal.trae.ai` (SG) / `coreva-normal.trae.ai` (US) |
+| `trae-cn` | Trae CN（trae.cn） | `api.trae.cn`、`trae-api-cn.mchost.guru` |
+| `trae-global` | Trae 国际版（trae.ai） | `growsg-normal.trae.ai`、`coresg-normal.trae.ai`（SG）/ `coreva-normal.trae.ai`（US） |
 
-> **Experimental (both).** The CN protocol was worked out from two
-> open-source relays, [wangqi233/trae2api](https://github.com/wangqi233/trae2api)
-> and [autumnsentiment/Trae2api-cn](https://github.com/autumnsentiment/Trae2api-cn),
-> and the international one from the same relays' realm table. Neither has
-> been run against a real account here: Trae CN has not been tried at all, and
-> Trae Global has been tried on one Free account in the SG region only — no
-> Pro and no US account. Paid-account behaviour (which models a plan lists,
-> what its allowance shows) is implemented from the interface's shape, not
-> confirmed on a live one. If something fails, open an issue and include the
-> error magpie shows.
+> **实验性（两者皆是）。** CN 协议是照着两个开源中转 [wangqi233/trae2api](https://github.com/wangqi233/trae2api) 与 [autumnsentiment/Trae2api-cn](https://github.com/autumnsentiment/Trae2api-cn) 摸索出来的，国际版协议来自这两个中转的区服表。两者都没有在这里针对真实账号运行过：Trae CN 完全没有试过，Trae Global 只在 SG 区的一个 Free 账号上试过 —— 没有 Pro 账号，也没有 US 账号。付费账号的行为（套餐会列出哪些模型、额度如何显示）是按界面的形态实现的，并未在真实账号上确认。如果出问题，请开 issue 并附上 magpie 显示的错误。
 
-## Sign-in
+## 登录
 
-A personal account signs in with **Trae CN account (browser)** or **Trae
-Global account (browser)**; an enterprise seat has its own way (see
-Enterprise below). The plugin opens that realm's authorization page
-(`www.trae.cn/authorization` or `www.trae.ai/authorization`, the IDE's client
-`ono9krqynydwx5`). Sign in there and allow the sign-in; the page then sends the
-browser back to a callback on `http://127.0.0.1:<port>/authorize` — it accepts
-no other kind of callback. The callback carries the account's Cloud-IDE-JWT,
-refresh token and account. Nothing needs pasting back.
+个人账号用 **Trae CN 账号（浏览器）** 或 **Trae Global 账号（浏览器）** 登录；企业席位有它自己的方式（见下文「企业（SaaS）账号」）。插件打开对应区服的授权页（`www.trae.cn/authorization` 或 `www.trae.ai/authorization`，IDE 的客户端 `ono9krqynydwx5`）。在那里登录并允许授权，页面随后把浏览器带回 `http://127.0.0.1:<port>/authorize` 回调 —— 它不接受其他任何形式的回调。回调携带账号的 Cloud-IDE-JWT、refresh token 和账号信息。不需要把任何内容粘贴回来。
 
-An account of one realm does not sign in to the other: trae.cn's accounts are
-not trae.ai's.
+一个区服的账号不能登录另一个区服：trae.cn 的账号不是 trae.ai 的账号。
 
-At sign-in the plugin creates the account's device and names it to the
-authorization page: `device_id` and `machine_id` (64-hex for Trae CN, 32-hex
-for Trae Global). Every request then sends that same device. The relays saw
-requests dropped when the device was new each time. A Trae CN `device_id` is
-15 digits since 0.2.71, the shape the client's device service registers,
-with a 64-hex machine id; Trae Global's stays 19 digits and 32 hex. Before
-0.2.71 the plugin made a 16-digit id and a 32-hex machine id (19/32 before
-0.2.16), and Trae CN's model host answered those 4011 (shown as 429) while
-the same account worked in the official app. A controlled pair on
-2026-12-11 — same account, same hour, no client — made a fresh 15/64
-sign-in answer `llm_utils_chat` 200 and a fresh 16/32 one answer 4011 on
-both hosts, plain and encrypted, so **no Trae client installation is
-needed**. The shape is not all that decides, though: on another account
-(plugins#2409) a fresh 15/64 sign-in was answered 4011 too, as was every
-device tried, while the official app answered in the same minute; and on
-one machine some 16/32 auths kept working beside others refused (#2358).
-See Errors for what the plugin says then. An auth stored with the old
-16/32 shape is left as stored, because the renewal is bound to it, and is
-not signed out, so an old auth that still works is not interrupted. Its
-chat is asked with that stored device. After the model host answers it
-4011, the same request is asked once more as a stable 15-digit id and
-64-hex machine id made from it, and later chats of that account use that
-device once that answers. A 1001 on it is answered as the stored device's
-4011, and later chats use the stored device and are not asked that way
-again. Signing in again is what changes the device the token was
-issued for. An account refused on every device is then asked through Trae
-CN's agent task (below).
-The daily check-in uses a 15-digit id (the device itself when
-already 15 digits, else one made from it; see Daily check-in).
+登录时插件会为该账号创建设备，并把它报给授权页：`device_id` 与 `machine_id`（Trae CN 为 64 位十六进制，Trae Global 为 32 位十六进制）。此后每个请求都发送同一个设备。中转方观察到每次请求都换新设备时请求会被丢弃。Trae CN 的 `device_id` 自 0.2.71 起是 15 位数字，这是客户端设备服务注册的形态，配 64 位十六进制的 machine id；Trae Global 保持 19 位数字与 32 位十六进制。0.2.71 之前插件生成 16 位 id 与 32 位十六进制 machine id（0.2.16 之前为 19/32），而 Trae CN 的模型主机会对这些返回 4011（显示为 429），同一账号在官方 app 里却正常。2026-12-11 的一次对照实验 —— 同一账号、同一小时、不装客户端 —— 显示全新的 15/64 登录让 `llm_utils_chat` 返回 200，全新的 16/32 登录在两个主机上（明文与加密）都返回 4011，因此**不需要安装 Trae 客户端**。不过设备形态并非唯一决定因素：在另一个账号上（plugins#2409）全新的 15/64 登录同样收到 4011，试过的每个设备都如此，而官方 app 在同一分钟却能正常使用；还有一台机器上多个 16/32 登录可用而另有被拒（#2358）。这种情况插件会说什么见「错误」。以旧 16/32 形态存下的 auth 原样保留，因为续期与它绑定，且不会被登出，所以仍能用的旧 auth 不会被打断。它的聊天就用存下的设备发问。在模型主机对它返回 4011 之后，同一请求会再用由它派生出的稳定 15 位 id + 64 位十六进制 machine id 问一次，一旦成功，该账号此后的聊天就用这个设备。在其上收到 1001 则按原设备的 4011 处理，后续聊天回到原设备，不再这样尝试。重新登录才会更换 token 被签发时的设备。所有设备都被拒的账号随后会走 Trae CN 的 agent task（见下文）。每日签到使用 15 位 id（设备本身已有 15 位则直接用，否则由它派生一个；见「每日签到」）。
 
-### Enterprise (SaaS) accounts
+### 企业（SaaS）账号
 
-Each provider has a second way, **Trae CN enterprise account (browser)** or
-**Trae Global enterprise account (browser)**, since 0.2.46. It opens the
-realm's enterprise console's own authorization page
-(`console.enterprise.trae.cn/authorization` or
-`console.enterprise.trae.ai/authorization`) with the same parameters and
-callback, except `auth_from=trae` (since 0.2.87; `auth_from=solo` is refused
-on migrated DoubaoTeam/DoubaoFlagship enterprise plans with "TraeWork 已升级为全新的
-TRAE", #2823). There the seat signs in with its TRAE enterprise email and
-password, the Doubao/Feishu tab, or the company's SSO. Since November 2026
-trae.cn's own page sends a signed-out browser to a Doubao/Feishu account
-sign-in (accounts.doubao.com) that has no way to an enterprise seat, so an
-enterprise account signing in again there was not recognised (@yalifesign
-on X). The console's page calls back with `userJwt`, `userInfo`,
-`refreshToken` and `host` (its Api host), read as below; a callback naming
-no host is taken as the console's seat. Read from the consoles' page code;
-**not tried with a real enterprise seat**.
+每个 provider 都有第二种方式：**Trae CN 企业账号（浏览器）** 或 **Trae Global 企业账号（浏览器）**，自 0.2.46 起。它打开该区服企业控制台自己的授权页（`console.enterprise.trae.cn/authorization` 或 `console.enterprise.trae.ai/authorization`），参数和回调与其他方式相同，唯独带 `auth_from=trae`（自 0.2.87 起；在迁移后的 DoubaoTeam/DoubaoFlagship 企业套餐上 `auth_from=solo` 会被拒绝，提示「TraeWork 已升级为全新的 TRAE」，#2823）。在那里席位用它的 TRAE 企业邮箱和密码、Doubao/飞书 标签页或公司的 SSO 登录。自 2026 年 11 月起 trae.cn 自己的页面会把未登录的浏览器送到 Doubao/飞书 账号登录（accounts.doubao.com），那里没有通往企业席位的入口，所以在那重新登录的企业账号不被识别（@yalifesign on X）。控制台的页面会回调 `userJwt`、`userInfo`、`refreshToken` 和 `host`（它的 Api 主机），按下文读取；没有给出 host 的回调按控制台席位处理。这是从控制台的页面代码读出来的；**未在真实企业席位试过**。
 
-Since 0.2.10 the authorization page also offers Trae's enterprise (SaaS / SSO)
-sign-in; before, the plugin asked the page to hide it (`hide_saas_login`), so
-an enterprise subscription could only sign in as a personal account. A host
-the sign-in names for the account is kept when it is an https host on Trae's
-own domains (`trae.cn`, `trae.ai`, `mchost.guru`): a model host other than the
-consumer site's own (`www`, `api`, `grow…`) takes the account's model
-requests, and a token host the callback names (`authHost`) takes its
-renewals. Any other host is ignored and the consumer hosts are used, as for a
-personal account, which is unchanged. The account's tenant and login-type
-fields are kept with the sign-in; nothing sends them.
+自 0.2.10 起授权页也提供 Trae 的企业（SaaS / SSO）登录；之前插件会让页面隐藏它（`hide_saas_login`），所以企业订阅只能按个人账号登录。登录为账号指明的 host，只要它是 Trae 自有域名（`trae.cn`、`trae.ai`、`mchost.guru`）上的 https 主机就保留：不是消费站点自有（`www`、`api`、`grow…`）的模型主机将接手该账号的模型请求，回调指明的 token 主机（`authHost`）接手它的续期。其他 host 都被忽略，改用消费主机，与个人账号一样。账号的 tenant 与登录类型字段随登录一起保留；没有任何地方发送它们。
 
-**Not tried with a real enterprise account.** Which hosts and fields an
-enterprise sign-in sends back is not known yet; if yours doesn't work, open an
-issue with what the sign-in page showed.
+**未在真实企业账号上试过。** 企业登录会返回哪些 host 和字段尚不清楚；如果你的不工作，请开 issue 并附上登录页显示的内容。
 
-One enterprise sign-in has since been seen to name
-`console.enterprise.trae.cn` as the account's host, and its usage is read
-from that console (see Usage). The tenant and login-type fields are still
-kept and never sent.
+后来从一个企业登录看到它把 `console.enterprise.trae.cn` 作为账号的 host，用量也是从那个控制台读的（见「用量」）。tenant 和登录类型字段仍然保留、从不发送。
 
-An enterprise seat's sign-in carries no uid or name (the console's
-`userInfo` returns neither). Since 0.2.94 the account a `conversation_id`
-is made for, and the per-account state beside it, come from the id (or
-email) the seat's token names, else its device: two enterprise seats no
-longer share one `conversation_id` (or one remembered console refusal /
-renewal). Trae is reported to answer 4011 to the second seat that uses one
-(plugins#2967).
+这样的席位在那个控制台上聊天，聊天会消耗席位额度池。并非每个租户的控制台都接受聊天：回答 4245 的控制台会给账号打上标记，此后它就在消费网关上聊天，用同一个登录但花登录自身的 credits（#1127、#1155）。
 
-Such a seat chats on that console, where a chat bills the seat pool. Not
-every tenant's console takes chats: one that answers 4245 marks the
-account, and from then on it chats on the consumer gateway, which takes
-the same login but spends the login's own credits (#1127, #1155).
+国际版部署也有企业控制台，位于 `console.enterprise.trae.ai`，同样的读取也在那里进行 —— **尚未验证**，见「用量」。
 
-The international deployment has an enterprise console too, at
-`console.enterprise.trae.ai`, and the same reading is done there — **not
-verified**, see Usage.
+### 国际区服的区域
 
-### The international realm's region
+Trae Global 有两个部署。登录返回的 `AIRegion`（或像 `api-us-east.trae.ai` 这样的 US auth host）选择 US 部署；其他都用 SG 部署。US 账号的模型请求发往 `coreva-normal.trae.ai`，用量页用 `api-us-east.trae.ai`；SG 账号用 `coresg-normal.trae.ai` 和 `api-sg-central.trae.ai`。无需任何配置：区域随保存的登录一起携带。
 
-Trae Global has two deployments. The sign-in's `AIRegion` (or a US auth host
-such as `api-us-east.trae.ai`) selects the US one; anything else uses the SG
-one. The US account's model requests go to `coreva-normal.trae.ai` and its
-usage page to `api-us-east.trae.ai`; the SG account uses
-`coresg-normal.trae.ai` and `api-sg-central.trae.ai`. Nothing has to be
-configured: the region rides in the saved sign-in.
+### 从文件导入账号
 
-### Importing accounts from a file
+自 0.2.90 起，magpie 可以从 JSON 文件导入账号，不必走浏览器：在 provider 上用 **从文件导入账号…**，或 `magpie accounts import trae-cn <file>…`（以及 `trae-global`）。该钩子是 magpie 的 `auth.import`；OpenCode 没有。
 
-Since 0.2.90, magpie can bring accounts in from a JSON file instead of the
-browser: **Import accounts from a file…** on the provider, or
-`magpie accounts import trae-cn <file>…` (and `trae-global`). The hook is
-magpie's `auth.import`; OpenCode has none.
-
-The file is a JSON export of Trae accounts: a list, an object with `accounts`
-(or `bundle.accounts`), one account object, or magpie's own
-`plugin-auth.json` (only the entries kept under the provider's id,
-`trae-cn` / `trae-cn#…`, are read, so no other provider's tokens are sent to
-Trae):
+文件是 Trae 账号的 JSON 导出：一个列表、带 `accounts`（或 `bundle.accounts`）的对象、单个账号对象，或 magpie 自己的 `plugin-auth.json`（只读取 provider id 下保留的条目，`trae-cn` / `trae-cn#…`，因此其他 provider 的 token 不会被发给 Trae）：
 
 ```json
 {
@@ -166,1144 +63,230 @@ Trae):
 }
 ```
 
-- `token` (or `access` / `accessToken` / `access_token`) is the account's
-  Cloud-IDE-JWT; `refreshToken` (or `refresh` / `refresh_token`) its refresh
-  token. An entry with only a refresh token is exchanged for a pair at
-  `/cloudide/…`, as an older sign-in page's was. `name` (or `accountId` /
-  `screenName` / `nickname` / `email`) labels the account; the uid is the
-  JWT's `data.id`, and its end the JWT's `exp`, whatever the file says.
-- **Trae spends a refresh token when it renews with it.** Importing renews an
-  account at once, so the tool the file came from may have to sign that account
-  in again. An account that isn't tried (see the next point) keeps its tokens.
-- At most 100 accounts are taken at a time, and none is begun after 100
-  seconds; the last result says how many are left to import on their own.
-- `cookies` are not kept: the host they are for (`trae.cn` or `trae.ai`) only
-  says which realm the account belongs to, and a file brought in under the
-  other provider is a failed result naming the right one. An entry the export
-  marks `enabled: false` is left out, and the same account twice in one file is
-  imported once.
-- Each account gets a fresh device and its ECDSA P-256 key pair at import, as
-  a browser sign-in makes them (15-digit device id and 64-hex machine id for
-  Trae CN, 19 and 32 for Trae Global). An entry from a magpie export that
-  already carries its device and key keeps them.
-- A token that still lives is bound to the fresh device as the browser
-  sign-in binds it (`/trae/api/v3/oauth/ExchangeToken`, with the `DeviceProof`
-  its key signs); when Trae won't take that, the token is kept as it came. A
-  token that has run out (or nearly) is renewed first: bound to its device
-  where the site can, else at `/cloudide/api/v3/trae/oauth/ExchangeToken`, so
-  a dead refresh token is a failed result with Trae's words. Trae Global has
-  no device-bound exchange: its expired tokens are renewed at `/cloudide/…`.
-- `auth.same` matches two sign-ins by their Trae user id (`uid`), so importing
-  an account already signed in through the browser (or importing it again)
-  updates that account in place, keeping the name it had. A personal account
-  and an enterprise seat of one id stay two.
+- `token`（或 `access` / `accessToken` / `access_token`）是账号的 Cloud-IDE-JWT；`refreshToken`（或 `refresh` / `refresh_token`）是它的 refresh token。只有 refresh token 的条目会像旧登录页那样在 `/cloudide/…` 换成一对 token。`name`（或 `accountId` / `screenName` / `nickname` / `email`）给账号起标签；uid 是 JWT 的 `data.id`，其到期时间是 JWT 的 `exp`，无论文件怎么说。
+- **Trae 续期时会消耗 refresh token。** 导入会立即续期账号，所以文件来源的那个工具可能得把这个账号重新登录一次。没有被尝试的账号（见下一点）保留它的 token。
+- 一次最多接收 100 个账号，且在 100 秒之后不再开始新的；最后的结果会说明还剩多少要自行导入。
+- `cookies` 不保留：它们所属的 host（`trae.cn` 或 `trae.ai`）只说明账号属于哪个区服，把文件放在另一个 provider 下导入会得到一个指明正确 provider 的失败结果。导出里标了 `enabled: false` 的条目被略过，同一文件里重复出现的同一账号只导入一次。
+- 每个账号在导入时都会得到新设备与其 ECDSA P-256 密钥对，正如浏览器登录会做的那样（Trae CN 为 15 位设备 id 与 64 位十六进制 machine id，Trae Global 为 19 与 32）。来自 magpie 导出的条目若已携带自己的设备与密钥，则沿用。
+- 仍然有效的 token 会像浏览器登录绑定那样绑到新设备上（`/trae/api/v3/oauth/ExchangeToken`，带其密钥签名的 `DeviceProof`）；Trae 不接受时，token 原样保留。已过期（或临近过期）的 token 会先续期：站点允许时绑到其设备上，否则在 `/cloudide/api/v3/trae/oauth/ExchangeToken`，因此失效的 refresh token 会得到带 Trae 原话的失败结果。Trae Global 没有绑设备的 exchange：它过期的 token 在 `/cloudide/…` 续期。
+- `auth.same` 按 Trae 用户 id（`uid`）匹配两次登录，所以导入一个已通过浏览器登录的账号（或再次导入它）会原地更新该账号，保留它原来的名字。同一 id 的个人账号与企业席位仍是两个账号。
 
-## Requests
+## 请求
 
-Chat completions (`@ai-sdk/openai-compatible`) are translated for the IDE
-agent's `POST https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat`:
+聊天补全（`@ai-sdk/openai-compatible`）被翻译为 IDE agent 的 `POST https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat`：
 
-- **Request:**
-  - The messages go as `{role, content: [{type: "text", text}]}`.
-  - The model goes as `config_name` and `model`, and as `model_name` the
-    `__dev` model the function's list names for it, when it names one.
-  - The function is the one whose model list has the model, the first that
-    names a `__dev` model for it (in the order `chat_v3`, the classic IDE's;
-    `solo_work_lite`, SOLO's Work mode; `solo_agent`, the TRAE agent's;
-    `solo_agent_lite`; `solo_coder`, SOLO's coder roster; `builder_v3`,
-    the Trae IDE's Builder; `builder`, its default agent). If Trae answers
-    4001, 4023 or 1005, the plugin tries the others once and remembers which
-    one worked.
-  - `session_id` is the conversation's, as the IDE keeps one per conversation:
-    the session magpie (or OpenCode) names the request by, else the chat's
-    first user message, which every later turn repeats, together with the
-    account the request is made as. Trae counts a conversation by it, so a
-    fresh one per request made one user send that takes several steps (a tool
-    result sent back, a retry, another function answering) count as a
-    conversation of its own — several rows in the usage detail, each under no
-    title. One conversation answered by two accounts (magpie failing over, or
-    rotating, inside it) is named twice then, as two conversations, so Trae
-    never reads one account's conversation as another's; that costs the two
-    halves of such a conversation their single row. The id is a salted hash,
-    so it says nothing of the words it was made from; the salt is this
-    machine's own, made once in `~/.config/magpie/trae-session-salt`
-    (`MAGPIE_TRAE_SESSION_SALT` names another file), so a conversation keeps
-    its `session_id` when magpie restarts the plugin (on any update). If that
-    file can't be read or made, each run of the plugin has a salt of its own,
-    as before 0.2.32. `request_id` is the request's own, fresh on every one.
-  - `conversation_id` is that same conversation, under the name the IDE's own
-    client sends it by: Trae CN 3.4.38's agent (libharness) names it beside
-    `session_id`, `access_type`, `metadata`, `scene_params`, `usage`,
-    `queue_id`, `request_seq` and `is_remote_req` in the request it puts to
-    `llm_utils_chat`. Trae's support asks a reporter for it by name when it
-    looks for a request in its logs, and a request that names no conversation
-    is one it cannot see as part of any conversation — it is booked as a
-    nameless one-off, which is what the usage detail shows for it. It is the
-    very conversation the `session_id` above names, so it is that id and not a
-    second one of its own (a second would make Trae read one conversation as
-    two).
-- **Headers:** TRAE SOLO CN 0.1.69's (`x-ide-version`/`x-app-version`
-  0.1.69, version code 20260917; Trae offers a model only to clients new
-  enough for it): `Authorization: Cloud-IDE-JWT …`, `X-Cloudide-Token`,
-  `x-app-id`, the device headers and `x-uid`. A model only the Trae CN
-  IDE's list has is asked as that IDE (3.4.30, 20261201; see below).
-- **Answer:** Trae always answers in its own SSE events:
-  - `output` gives `response`/`content` and `reasoning_content`/`reasoning`.
-    Text under `message`, `delta` or an event with no name is the answer's
-    too.
-  - `token_usage`, `done` and `error` mark usage, the end and failures.
-    What `token_usage` says the prompt cache read and wrote
-    (`cache_read_input_tokens`, `cache_creation_input_tokens`) goes on under
-    those names, and `reasoning_tokens` as
-    `completion_tokens_details.reasoning_tokens`. DeepSeek's
-    `prompt_cache_hit_tokens` and `cached_tokens` are read as cache reads
-    too. A `token_usage` that names no cache count at all goes on with
-    `magpie_cache_unknown: true`, so magpie shows the cache as unknown,
-    not as a 0% miss (0.2.26). So does one that counts 0 read and 0
-    written: Trae answers that while it bills the turn at its cache price
-    (0.2.31).
-  - After the answer the plugin reads Trae's commercial session usage
-    (`/api/v1/commercial/get_session_usage`). That record is the
-    conversation's, since `session_id` is (above), and it holds all of its
-    turns' charges and cache reads together, so a turn reports its share of
-    it: the record now, less the record last read for that conversation. A
-    turn with no baseline yet — the conversation's first one here, or a
-    caller that names each request's own session — is reported as it is when
-    the record holds only that turn's own prompt and reply; one that holds
-    more is the conversation's, and is only the baseline of the turns after
-    it. A record that hasn't moved past that baseline is one still being
-    written — it holds the earlier turns already — so it is read again within
-    the wait; a turn whose record never moves reports nothing, no `credit`
-    and no `cached_tokens`, rather than a false 0, and the next turn's share
-    then covers both. A record that moved is not settled either until its
-    cache read or its credits moved too: Trae writes a turn's tokens first
-    and its cache read and charge a moment later, and a record read between
-    the two gave the turn a false `cached_tokens: 0` and became the baseline
-    (plugins#2565, 0.2.75). One still half-written when the wait is over
-    reports nothing and leaves the baseline as it was; a conversation's first
-    turn, which has none, takes it as the baseline (0.2.76). A share's cache
-    read is no more than the prompt of the turn reporting it. Its `credits_by_source` (a string, where `credits_float` rounds
-    a small charge to 0) goes on the response as `usage.credit` (and
-    `usage.credits`): magpie's ledger reads the singular `credit`, as kiro
-    reports it (yetone/magpie#4328), and its
-    `extra_info.cache_read_token` fills `cached_tokens` when `token_usage`
-    named no cache read (0.2.58). A record that counts 0 read leaves the
-    cache unknown: since 12-28 Trae CN settles every turn with 0 while it
-    charges the cache price (#3102, 0.2.109). A cache count the stream did name wins;
-    a refused or failed lookup leaves the answer unchanged. The host is
-    `TRAE_USAGE_API_HOST` when set, else the realm's own — and Trae CN is the
-    one realm that has one: Trae Global's commercial host is not known
-    (`api5-normal.trae.ai` does not resolve), so its turns read no settlement
-    at all rather than ask a host that never answers. A read has a
-    timeout of its own (1.5 s), and is asked again after one while the wait
-    lasts (0.2.76). An answer's end waits for the record 3 s at most, for a
-    stream and a body alike, since Trae settles a turn a second or more after
-    it ends (0.2.75; it was 400 ms for a stream). The reads go on to the end
-    of the wait, with the last one kept for it (0.2.76), and stop as soon as
-    the record settles. A stream's answer and its finish are out before the
-    wait: only its usage frame and `[DONE]` wait, and the stream is sent an
-    SSE `: keepalive` comment after 2 seconds of quiet while they do. An enterprise model asked at its own endpoint (0.2.53) is
-    the tenant's own service, which Trae books nothing for: its usage is that
-    endpoint's own, and no settlement is read.
-    Two requests of one conversation in flight together (a title asked
-    beside the body, a subagent) each read the record from the same last
-    reading, so the earlier turn's share can be counted in both; Trae's own
-    totals stay right, and reads are not serialized because a turn would
-    then wait behind another's read.
-    `done`'s `finish_reason` `length`/`max_tokens` is OpenAI's `length`.
-  - Queue events are ignored.
-  - A `{"reasoning_content": …}` object written into the text is reasoning,
-    and reasoning Trae sends again is sent once.
+- **请求：**
+  - 消息以 `{role, content: [{type: "text", text}]}` 发出。
+  - 模型以 `config_name` 和 `model` 发出；若该 function 的模型列表为它命名了 `__dev` 模型，`model_name` 就是那个 `__dev` 模型。
+  - function 是模型列表里含有该模型的那个，优先取为其命名了 `__dev` 模型的第一个（顺序为 `chat_v3`（经典 IDE 的）、`solo_work_lite`（SOLO 的 Work 模式）、`solo_agent`（TRAE agent 的）、`solo_agent_lite`、`solo_coder`（SOLO 的 coder 名册）、`builder_v3`（Trae IDE 的 Builder）、`builder`（其默认 agent））。如果 Trae 回答 4001、4023 或 1005，插件会把其余 function 各试一次并记住成功的那个。
+  - `session_id` 是该会话的 id，正如 IDE 每个会话保留一个：即 magpie（或 OpenCode）给该请求命名的 session，否则是聊天的第一条用户消息（后续每一轮都会重复它），再结合请求所用的账号。Trae 用它来计数一个会话，所以每个请求都用新 id 会让一次需要多步的用户发送（回传一次工具结果、一次重试、另一个 function 作答）各自成为一个会话 —— 用量详情里出现多行、都没有标题。一个会话由两个账号回答（magpie 在其中途故障转移或轮换）时就会有两个名字、算作两个会话，这样 Trae 永远不会把一个账号的会话当成另一个账号的；代价是这样的会话两部分都失去了合并的那一行。该 id 是加盐哈希，不含它由什么文字生成的信息；盐是本机自己的、只生成一次并保存在 `~/.config/magpie/trae-session-salt`（`MAGPIE_TRAE_SESSION_SALT` 可指定另一个文件），所以 magpie 重启插件（任何更新）后会话仍保持它的 `session_id`。如果该文件读不到或建不了，插件每次运行各自有一个盐，和 0.2.32 之前一样。`request_id` 是请求自己的，每个请求都是新的。
+  - `conversation_id` 就是同一个会话，用的是 IDE 自身客户端发送它的名字：Trae CN 3.4.38 的 agent（libharness）在发往 `llm_utils_chat` 的请求里把它和 `session_id`、`access_type`、`metadata`、`scene_params`、`usage`、`queue_id`、`request_seq`、`is_remote_req` 放在一起。Trae 的客服在日志里找请求时会向报告者点名要它，而没有命名任何会话的请求，它无法视为任何会话的一部分 —— 会被记作无名的一次性请求，这就是用量详情里显示的样子。它就是上面 `session_id` 指定的那个会话，所以就是那个 id，而不是另一个新 id（再有一个会让 Trae 把一个会话读成两个）。
+- **请求头：** TRAE SOLO CN 0.1.69 的（`x-ide-version`/`x-app-version` 为 0.1.69，version code 20260917；Trae 只会把模型提供给足够新的客户端）：`Authorization: Cloud-IDE-JWT …`、`X-Cloudide-Token`、`x-app-id`、设备相关头和 `x-uid`。只有 Trae CN IDE 的列表里才有的模型，会以那个 IDE 的身份询问（3.4.30，20261201；见下文）。
+- **回答：** Trae 始终用自己的 SSE 事件作答：
+  - `output` 给出 `response`/`content` 与 `reasoning_content`/`reasoning`。`message`、`delta` 或没有名字的事件下的文本也是回答的一部分。
+  - `token_usage`、`done` 与 `error` 分别标记用量、结束与失败。`token_usage` 说明的 prompt 缓存读写（`cache_read_input_tokens`、`cache_creation_input_tokens`）以这些名字写上去，`reasoning_tokens` 写为 `completion_tokens_details.reasoning_tokens`。DeepSeek 的 `prompt_cache_hit_tokens` 和 `cached_tokens` 也会当作缓存读取来读。完全没有给出缓存计数的 `token_usage` 会带上 `magpie_cache_unknown: true`，这样 magpie 把缓存显示为未知，而不是 0% 未命中（0.2.26）。读和写都是 0 的也一样：Trae 在此按缓存价格计费时（0.2.31）会给出这种回答。
+  - 回答之后，插件读取 Trae 的商业会话用量（`/api/v1/commercial/get_session_usage`）。由于 `session_id` 就是会话本身（见上文），那条记录属于该会话，汇集了它所有轮次的计费与缓存读取，所以一轮只报告它自己在这一记录中的份额：现在的记录减去上次为该会话读到的记录。还没有基线的轮次 —— 该会话在这里的第一轮，或者调用方为每个请求各起一个 session —— 当记录只包含这一轮自己的 prompt 和回复时按原样报告；若包含更多，则是整段会话的记录，它只成为后续轮次的基线。记录若没有越过基线，说明它还在被写入 —— 它已经包含更早的轮次 —— 会在等待时间内再读一次；一直没动的记录什么都不报告，既不报 `credit` 也不报 `cached_tokens`，而不是谎报 0，随后下一轮的份额会把两者都补上。读取到记录移动了也不算结算完成，直到它的缓存读取或 credits 也移动了：Trae 会先写一轮的 token，稍后才写缓存读取和费用，夹在两者之间读到的记录会给这一轮一个错误的 `cached_tokens: 0` 并成为基线（plugins#2565，0.2.75）。等待结束时仍写了一半的记录什么都不报告，并保持基线和原来一样；会话的第一轮没有基线，则把它作为基线（0.2.76）。份额的缓存读取不超报告它的这一轮的 prompt。`credits_by_source`（一个字符串，而 `credits_float` 会把很小的费用舍入为 0）作为 `usage.credit`（以及 `usage.credits`）写进响应：magpie 的账本读单数 `credit`，正如 kiro 报告它那样（yetone/magpie#4328）；`token_usage` 没有给出缓存读取时，它的 `extra_info.cache_read_token` 会填充 `cached_tokens`（0.2.58）。流里明确给出的缓存计数优先；被拒绝或失败的查询不改变回答。主机由 `TRAE_USAGE_API_HOST` 指定，否则用区服自己的 —— 只有 Trae CN 有这个主机：Trae Global 的商业主机未知（`api5-normal.trae.ai` 解析不了），所以它的轮次完全读不到结算记录，而不是去问一个永不回应的主机。该读取有自己的超时（1.5 秒），并在等待期间超时后再问一次（0.2.76）。无论流式还是单次响应体，回答的结束最多等待记录 3 秒，因为 Trae 会在轮次结束一秒多之后才结算（0.2.75；流式之前是 400 毫秒）。读取会持续整个等待时间，并保留最后一次用于结果（0.2.76），一旦记录结算立即停止。流的回答和结束先发出再等：只有它的 usage 帧和 `[DONE]` 在等，且等待期间流静默 2 秒后会发一条 SSE `: keepalive` 注释。发到企业自有端点上的企业模型（0.2.53）是租户自己的服务，Trae 不为它记账：用量就用那个端点自己的，也不读结算。同一会话的两个请求同时在途（正文旁边要一个标题、一个子代理）各自从同一个上一次读取处读取记录，所以较早一轮的份额可能被两者都算进去；Trae 自己的总数仍然正确，读取也不串行化，否则一轮会排在另一轮读取后面。`done` 的 `finish_reason` 中 `length`/`max_tokens` 对应 OpenAI 的 `length`。
+  - 队列事件被忽略。
+  - 写进文本里的 `{"reasoning_content": …}` 对象是推理，Trae 再发一次的推理只发一次。
 
-  The plugin turns these into an OpenAI stream or a single body. A reply
-  that fails (an `error` event, or Trae's stream breaking off) ends with the
-  error and `[DONE]`, with no finish.
-- **Tools:**
-  - The tools go natively in `tools`, with `parameters` as a JSON string.
-    A past call goes back as the turn Trae made it: an assistant
-    `tool_calls` message carrying it (each call
-    `{id, type: "function", function_call: {name, arguments}}`) and a
-    `tool` message after it answering it. Trae answers such a history with
-    native calls; asked for its calls in text instead — a system prompt
-    describing a `<tool_call>` block, earlier calls written out as one —
-    models write them as blocks, and a block the stream cuts short is an
-    error (plugins#38). Trae takes no two messages of one role in a row,
-    so an assistant turn's text is folded into the calls turn after it
-    and consecutive calls turns join one `tool_calls` list.
-  - For a Kimi (Moonshot) model the tools' schemas are first rewritten for
-    Moonshot's "moonshot flavored json schema", which Trae's 4027 "tool call
-    failed" quotes when it refuses them: an `enum` or `const` with no `type`
-    gets the one its values have, a `$ref` beside a `type` and a `type` beside
-    an `anyOf` are written as Kimi holds them (the same rules as kimi-work's).
-    The request's own tools are not changed, and a schema Kimi takes as it is
-    goes byte for byte. Other models' tools go as they are.
-  - A call with no name is dropped, and the `tool` result answering it
-    with it: Trae requires the name, and an empty `tool_calls` list with a
-    result naming no call is not a turn it takes.
-  - A result with no text goes as `(no output)` (`(the result's image
-    follows)` when it had only an image): Trae refuses the whole request
-    with 4027 when a result's text is empty, reading the calls turn as
-    unanswered (measured on Trae CN in #251). A result answering no call
-    the history sends goes back as text in a `user` turn.
-  - A request that names no tools to Trae (none sent, or `tool_choice:
-    "none"`, such as a summary) sends its past calls and results as text,
-    as before: every live run of the native turns carried the tools.
-  - GLM also writes its own template, `<tool_call>name<arg_key>k</arg_key>
-    <arg_value>v</arg_value></tool_call>` (a string kept as written, other
-    types read as JSON), and sometimes a whole call into a native call's
-    name; both are read as the call. A name that holds the wrapper with
-    GLM's tags where its service stopped mid-call — `{"name":"bash",
-    "arguments":{"command</arg_key><arg_value>ls</arg_value>` — is read too:
-    the tags are the service's own handoff, so what stands between them is
-    the model's text (a quote left unescaped read as the quote it is, a
-    comma inside a value kept, a field's closing tag ending the value before
-    it), and the fields the native call did carry are kept beside the ones
-    the name's own text fills in. A name whose tool the request doesn't
-    have, or one no field can be read from, goes on as written, as any other
-    unknown tool does.
-  - A block is read as models get it wrong too: every quote escaped
-    (`{\"name\":…}`), quotes or backslashes in a string left unescaped, an
-    opener with the name as an attribute (`<tool_call name="bash">` with
-    `<parameter name="k">v</parameter>`), or JSON that is whole when the
-    stream ends without `</tool_call>`. A block that still can't be read,
-    or is cut short, is never sent on as the answer: the reply ends with an
-    error (a 502 without a stream), so the gateway can try again
-    (plugins#38). A `<tool_call>` in backticks or a code fence is text.
-  - Kimi and MiMo sometimes write a call in the tags they were trained on:
-    Qwen's `<function=name><parameter=k>v</parameter></function>` (bare or
-    inside `<tool_call>`), or Anthropic's `<function_calls>` around one or
-    more `<invoke name="…"><parameter name="k">v</parameter></invoke>`.
-    Each is read as a call, a parameter's value as JSON unless the tool's
-    schema says string, and one cut short is an error as above. These
-    tags are read only for a tool the request declared; for any other, or
-    in backticks or a code fence, they stay text.
-  - Calls from either source become OpenAI `tool_calls`. A name matching a
-    requested tool but for case or punctuation (`Read`) goes on as the
-    request's (`read`); any other goes on as written, so the agent can say
-    the tool doesn't exist.
-  - Trae requires the message answering a call to follow the call: the
-    results of parallel calls go out as consecutive `tool` messages, with
-    nothing between them, or the later ones lose their answer (11148).
-  - Images: Trae's lists mark each model `multimodal` true or false (the
-    Doubao-Seed models, Kimi K3 and K2.6, Qwen 3.7 Plus and MiniMax M3 take
-    images; GLM-5 and DeepSeek V4 don't). A model marked true is listed
-    as one that takes images, and an image sent to it goes in the
-    message's content as an OpenAI `image_url` part beside the text, as
-    TRAE's own agent sends one (plugins#161). A model marked false gets
-    "[an image, which this model can't see]" in its place. A model whose
-    list hasn't been read is sent its images, unless the fallback list
-    says it takes none.
-    A tool result's images go in a `user` message after the whole run of
-    results, not in the `tool` turn: measured on the live endpoint, an
-    `image_url` part in a `tool` turn reaches Kimi K2.6 but not
-    Doubao-Seed (it answered "Blue"/"Black" to a red image), while the
-    user-turn placement is read by both. The results of one turn stay
-    consecutive — nothing may go between them (11148) — so the images
-    wait for the last of them.
+  插件把这些转换成 OpenAI 流或单个响应体。失败的回复（一个 `error` 事件，或 Trae 的流中断）以错误和 `[DONE]` 结束，没有 finish。
 
-The model list is the account's own, from
-`/api/ide/v1/batch_get_detail_param`, every function's list in one ask, as
-TRAE SOLO CN asks it (`/api/ide/v1/get_detail_param`, one function at a
-time, when the batch gives none, or only empty lists). Since 2026-12-03
-Trae Global's `get_detail_param` answers an empty list for every function,
-so a read where neither gives a model is a read that failed, not an
-account with none (0.2.64, plugins#1928): the last list that answered
-stands, and magpie is told the list wasn't read now, so it keeps its own.
-The lists are put together: SOLO and the
-TRAE agent list models `chat_v3` doesn't (deepseek-v4.1-flash is the TRAE
-agent's, `solo_agent`), and SOLO's coder roster lists models no other chat
-function does (`glm-5v-turbo`, `kimi-k2.5`, `minimax-m2.7`,
-`qwen-3.6-plus`, each answering through `solo_coder`). The Trae IDE's
-own lists are asked too (0.2.63): `builder_v3`, the one its model picker
-shows outside SOLO, and `builder`, its default agent's, as Trae CN 3.4.24
-asks them beside `chat_v3` and `solo_agent`. Before, a model the IDE
-offers only there (a free model in its picker, Kuka in a Discord report) wasn't
-listed. They are asked last, so a model SOLO lists too keeps its
-function. Trae CN also lists some models only to a 3.4.x IDE (0.2.67,
-plugins#2241: `Kuka-T`, `deepseek-v4.1-flash-350K` to `-500K`,
-`glm-5.3_advisor`, `search_agent_dpsk_v4.1_flash`, all in `solo_agent`),
-so a personal Trae CN account's batch is asked a second time, at once, as
-the IDE 3.4.30 (only the four version headers differ). The models only
-that answer has are added and are asked as the IDE too, since Trae answers
-them 4001 as SOLO; every model SOLO lists keeps SOLO's entry and identity.
-That ask failing costs only its models. A model the fallback list doesn't
-name, asked before the list was read, is read for first. Left out are the
-IDE's helpers (`usage` other than
-`chat_completion`: summary, fast_apply…), configs switched off and the
-custom-model slots. An enterprise's own built-in models
-(`config_source` 2, "Enterprise-builtin" in Trae CN's picker) are listed
-since 0.2.41 (#1258), unless the admin switched one off (`status` false); a
-personal custom model (`config_source` 3) is not, its key being in the
-user's IDE only. A chat with an enterprise model carries `config_source`
-2, `is_custom_model` true, and the `model_name` and `provider` of its
-`model_detail_list` entry (its `__dev` one, else the first) at the top of the
-body, as Trae CN 3.4.20's own `llm_utils_chat` request does (0.2.43; 0.2.41
-put them under `user_message_context.model_info`, and an enterprise seat got
-4001 "the param is invalid" on every function; 0.2.42 read `provider` off the
-config, where Trae's list doesn't carry it, sent no `model_name`, and got
-4023 "something went wrong") — **not verified with a real enterprise seat**.
-An enterprise model whose `config_name` a Trae preset has too (Trae CN lists
-`kimi-k3.1-pro` as both, the tenant's one on `aliyuncs`) is listed as
-`<provider>//<config_name>`, as the enterprise console writes it
-(`aliyuncs//kimi-k3.1-pro`), and is still asked by its bare `config_name`
-with `config_source` 2; the preset keeps the bare id. Before 0.2.59 both
-went under the bare id, the preset's entry won, and the enterprise model
-couldn't be asked (#1605). An enterprise model no preset shares a name with
-keeps its `config_name` as its id, and answers to `<provider>//<config_name>`
-too. A refused chat's error names
-the model, the functions tried and the host, says when the account's
-list doesn't have the model, and names a preset's enterprise twin.
+- **工具：**
+  - 工具以原生方式放在 `tools` 里，`parameters` 是 JSON 字符串。过去的调用按 Trae 当时生成的轮次回传：一条携带它的助手 `tool_calls` 消息（每个调用为 `{id, type: "function", function_call: {name, arguments}}`），后面跟一条回答它的 `tool` 消息。Trae 对这种历史回复原生调用；如果改为向它要文本形式的调用 —— 用系统提示描述 `<tool_call>` 块、把之前的调用写成这种块 —— 模型就会写这种块，而流把块截断时会变成错误（plugins#38）。Trae 不接受连续两条同角色消息，所以助手轮次的文本会折叠进它后面的调用轮次，连续的调用轮次会合并成一个 `tool_calls` 列表。
+  - 对于 Kimi（Moonshot）模型，工具的 schema 会先改写成 Moonshot 的 "moonshot flavored json schema"，Trae 在拒绝它们时会用 4027 "tool call failed" 引用它：没有 `type` 的 `enum` 或 `const` 会补上其值的类型，与 `type` 并列的 `$ref` 以及与 `anyOf` 并列的 `type` 会按 Kimi 接受的形式写（与 kimi-work 相同的规则）。请求自己的工具不会被改动，Kimi 原样接受的 schema 逐字节保持不变。其他模型的工具原样发送。
+  - 没有名字的调用会被丢弃，回答它的 `tool` 结果也一并丢弃：Trae 要求有名字，而空的 `tool_calls` 列表配上不指明任何调用的结果不是它能接受的轮次。
+  - 没有文本的结果会写成 `(no output)`（只有图片时为 `(the result's image follows)`）：结果的文本为空时 Trae 会以 4027 拒绝整个请求，把它当成调用轮次未被回答（在 Trae CN 上测得，#251）。回答不了历史所发送调用的结果，会作为文本放在 `user` 轮次里发回去。
+  - 向 Trae 不指定任何工具的请求（没有发送工具，或 `tool_choice: "none"`，例如摘要）会像以前一样把过去的调用和结果作为文本发送：原生轮次的每次实际运行都会携带工具。
+  - GLM 还会写它自己的模板 `<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`（字符串保持原样，其他类型按 JSON 读），有时会把整个调用写进原生调用的名字里；两者都按该调用读取。名字里含有 GLM 标签的包装、并且其服务在调用中途停下 —— `{"name":"bash","arguments":{"command</arg_key><arg_value>ls</arg_value>` —— 也会被读取：这些标签是服务自己的交接，所以它们之间的是模型文本（未转义的引号按它本来的引号读，值里的逗号保留，字段的闭合标签在它之前结束值），原生调用原本携带的字段与名字文本补全的字段并存。名字对应的工具不在请求中，或读不出任何字段的，原样发送，和任何未知工具一样。
+  - 模型写错时块也会被读取：所有引号都转义（`{\"name\":…}`），字符串里的引号或反斜杠未转义，开头把名字写成属性（`<tool_call name="bash">` 配 `<parameter name="k">v</parameter>`），或者流在 `</tool_call>` 之前结束但 JSON 已完整。仍然读不了或被截断的块绝不会当作回答发送：回复以错误结束（非流式时为 502），网关可以重试（plugins#38）。反引号或代码围栏里的 `<tool_call>` 只是文本。
+  - Kimi 和 MiMo 有时会用它们训练过的标签写调用：Qwen 的 `<function=name><parameter=k>v</parameter></function>`（裸写或在 `<tool_call>` 内），或 Anthropic 的 `<function_calls>` 包着一个或多个 `<invoke name="…"><parameter name="k">v</parameter></invoke>`。每处都按调用读取，参数值按 JSON 解析，除非工具的 schema 声明是字符串；被截断的按上文的错误处理。这些标签只对请求声明过的工具读取；对其他工具、或在反引号/代码围栏中，它们仍是文本。
+  - 来自任一来源的调用都会变成 OpenAI `tool_calls`。名字与请求的工具仅差大小写或标点（`Read`）的，按请求中的名字（`read`）发送；其他都原样发送，以便 agent 告知该工具不存在。
+  - Trae 要求回答调用的消息紧跟在调用后：并行调用的结果要作为连续的 `tool` 消息发出，中间不能插入任何消息，否则后面的结果会丢失回答（11148）。
+  - 图片：Trae 的列表会把每个模型标为 `multimodal` true 或 false（Doubao-Seed 系列、Kimi K3 与 K2.6、Qwen 3.7 Plus、MiniMax M3 接受图片；GLM-5 与 DeepSeek V4 不接受）。标为 true 的模型被列出为接受图片，发给它的图片会按 TRAE 自己的 agent 发送方式，作为 OpenAI `image_url` 部分放在消息的 content 中与文本并列（plugins#161）。标为 false 的模型会在原位置收到 "[an image, which this model can't see]"。尚未读取列表的模型会发送图片，除非回退列表说明它不接受。
+    工具结果中的图片放在所有结果之后的 `user` 消息里，而不是 `tool` 轮次里：在实际端点上测得，`tool` 轮次中的 `image_url` 部分能到达 Kimi K2.6，但到不了 Doubao-Seed（它对红色图片回答 "Blue"/"Black"），而放在用户轮次两者都能读到。一轮的结果必须连续 —— 中间不能插入任何消息（11148）—— 所以图片要等到最后一个结果之后再发。
 
-On Trae CN an account is listed only the models its plan has (0.2.61).
-Trae's list names every model to every account, each entry's
-`display_contact_config` naming the plans that may use it
-(`access.data.identity_list`: Free 0, Pro 1, Pro+ 2, Ultra 3, Trial 4,
-Lite 5, Express 100), and Trae's IDE greys out the rest; asked anyway,
-Trae answers 1005 with `extra` `{"plan":N}` (a Lite account asking
-Kimi-K3.1-Pro, plan 5). The account's plan is read as trae.cn's own site
-reads it, from the credits page's packs (`ide_user_ent_usage`): each pack
-not hidden whose `product_type` is a plan's (Express 100, Ultra 6, Pro+ 4,
-Pro 1, Lite 8, Free 0), the highest first, then the latest to start; none
-is Free, and a pack bought on top (2, 3, 5, 7, 9) doesn't count. A model
-whose identities leave the plan out is left out of that account's list,
-its Max with it. When the page can't be read, or an entry names no
-identities, nothing is left out; an enterprise seat's plan isn't read, and
-an enterprise model is never left out. A model Trae turns away with a plan
-anyway is left out of that account's list for 6 hours, or until its plan
-reads otherwise (#1501's glm-5.4). Trae Global's billing is another page
-and its plans another table, so its lists are served whole as before.
-**Not tried on a real account of each plan.**
+模型列表来自账号自己的 `/api/ide/v1/batch_get_detail_param`，一次问出每个 function 的列表，正如 TRAE SOLO CN 的做法（当批量请求没有给出列表，或只给出空列表时，回退到 `/api/ide/v1/get_detail_param`，一次一个 function）。自 2026-12-03 起 Trae Global 的 `get_detail_param` 对每个 function 都回答空列表，所以一次两个接口都没给出任何模型的读取是一次读取失败，而不是账号没有模型（0.2.64，plugins#1928）：最后一次有回答的列表保持不变，并告知 magpie 这次列表没有读到，由它保留自己的列表。各列表会合并：SOLO 与 TRAE agent 列出 `chat_v3` 没有的模型（deepseek-v4.1-flash 是 TRAE agent 的，`solo_agent`），SOLO 的 coder 名册列出其他聊天 function 都没有的模型（`glm-5v-turbo`、`kimi-k2.5`、`minimax-m2.7`、`qwen-3.6-plus`，各自由 `solo_coder` 作答）。Trae IDE 自己的列表也会被询问（0.2.63）：`builder_v3`（它在 SOLO 之外模型选择器里显示的那个）与 `builder`（其默认 agent 的），正如 Trae CN 3.4.24 在 `chat_v3` 和 `solo_agent` 之外还会问它们。此前，只有 IDE 提供的模型（其选择器里的免费模型、Discord 报告里的 Kuka）不会被列出。它们最后询问，所以 SOLO 也列出的模型保留它自己的 function。Trae CN 还会只向 3.4.x IDE 列出某些模型（0.2.67，plugins#2241：`Kuka-T`、`deepseek-v4.1-flash-350K` 至 `-500K`、`glm-5.3_advisor`、`search_agent_dpsk_v4.1_flash`，都在 `solo_agent`），所以个人 Trae CN 账号的批量请求会立即再以 IDE 3.4.30 的身份问一次（只有四个版本头不同）。只有这次回答才有的模型会被添加，并以 IDE 的身份询问，因为以 SOLO 身份问它们会得到 4001；SOLO 列出的每个模型都保留 SOLO 的条目与身份。那次询问失败只会损失它的模型。回退列表中没有名字、且在列表读取前就被询问的模型，会先触发一次列表读取。被排除的是 IDE 的辅助项（`usage` 不是 `chat_completion` 的：summary、fast_apply……）、被关掉的配置以及自定义模型槽位。企业自带模型（`config_source` 2，Trae CN 选择器里的 "Enterprise-builtin"）自 0.2.41 起会列出（#1258），除非管理员关掉其中一个（`status` false）；个人自定义模型（`config_source` 3）不会列出，因为它的 key 只在用户的 IDE 里。与企业模型的聊天会在请求体顶部带上 `config_source` 2、`is_custom_model` true，以及其 `model_detail_list` 条目（取 `__dev` 那个，否则第一个）中的 `model_name` 和 `provider`，正如 Trae CN 3.4.20 自己的 `llm_utils_chat` 请求（0.2.43；0.2.41 曾把它们放在 `user_message_context.model_info`，结果企业席位在每个 function 上都得到 4001 "the param is invalid"；0.2.42 从配置读 `provider`，而 Trae 的列表并不带它，于是没发 `model_name`，得到 4023 "something went wrong"）—— **未在真实企业席位验证**。若某个企业模型的 `config_name` 也被 Trae 预设拥有（Trae CN 把 `kimi-k3.1-pro` 同时列为两者，租户的那个在 `aliyuncs` 上），它会被列为 `<provider>//<config_name>`，正如企业控制台的写法（`aliyuncs//kimi-k3.1-pro`），询问时仍用不带前缀的 `config_name` 并带 `config_source` 2；预设保留不带前缀的 id。0.2.59 之前两者都放在裸 id 下，预设条目胜出，企业模型无法被询问（#1605）。没有任何预设同名的企业模型以 `config_name` 作为 id，也响应 `<provider>//<config_name>`。被拒绝的聊天的错误会指出模型、试过的 function 和主机，说明账号的列表里没有该模型时的情况，并指出某个预设对应的企业同名项。
 
-Context is the list's
-`context_window_tokens.max` for a model measured to serve a prompt past its
-`dev` budget on the base entry (yetone/magpie#5809 and the measurements in
-its follow-up, all on Trae CN; the models are listed in `WIDENED`, and
-Trae Global's keep `dev`), else `dev`; `dev` is
-the budget Trae's own agent asks with, and on a model with that evidence a
-request past it is served rather than refused. Output the `__dev` model's
-`max_tokens` (an enterprise model's own detail's, since 0.2.44). That `max_tokens` is sent with every chat, the agent's limit
-held to it and it sent when the agent names none, as Trae's own client
-sends the model's `max_tokens` with each model: asked with none, an
-enterprise seat's replies stopped at exactly 2000 output tokens (0.2.43).
-They still did on 0.2.44 with `max_tokens` 4096 asked, so since 0.2.45 an
-enterprise model's limit also goes in `enterprise_custom_hyper_params`
-(`max_tokens`, the detail's `prompt_max_tokens`, `multimodal`), where Trae
-CN 3.4.22's own agent task puts it — read from the binary, **not verified
-with a real enterprise seat**. A reply Trae ends with "stop" (or no reason)
-after using every token it was let have — the `max_tokens` sent, or 2000
-for an enterprise model — ends with `finish_reason: "length"`, so an agent
-knows it was cut. Trae's `completion_tokens` count the reasoning, which
-`max_tokens` doesn't bound, so since 0.2.54 a reply is taken as cut at
-`max_tokens` only when the count is that limit exactly or what it said past
-its reasoning reached it (plugins#1503: GLM-5.3's whole "OK" to
-`max_tokens` 16, 55 tokens of them 52 reasoning, went out as `length`). Since 0.2.48 a tool call such a reply was cut in (its
-arguments not whole JSON) is not sent as a call: the reply ends with
-`length` and the text before the call (plugins#1366, a call cut at 2000
-went out as `tool_calls` and the agent stopped on it). A whole call in a
-cut reply goes out as a call; a stream holds back only a call whose
-arguments aren't whole until it ends. Trae CN 3.4.22's own llm_utils_chat
-requests carry no field that lifts the 2000, so since 0.2.49 an
-enterprise model's reply that Trae cut at exactly 2000 with text written
-and no whole call is asked on: the same request, session and function
-again, the text so far as the assistant's turn and a short ask to go on
-where it stopped after it, with what is left of the agent's limit as
-`max_tokens`. The answers go out as one reply, in a body or a stream, its
-usage summed, its end the last answer's. A cut call is left out and the
-next answer writes it. Asking stops at a whole call, at the agent's limit,
-after 16 answers, or when a next ask fails (the reply then ends cut, with
-`length`). A cut reply with only reasoning, or a call with nothing written
-before it, is not asked on. Since 0.2.50 a later answer that Trae cut in
-the model's reasoning or in a call, with no text of its own, is asked on
-too, from the text the earlier answers wrote (a reasoning model asked to go
-on reasons again first, and its round 2 was 7683 characters of reasoning
-cut at 2000), up to 3 such answers in a row. While a next ask waits, the
-stream is sent an SSE comment (`: keepalive`) after 2 seconds with nothing
-sent, so the agent doesn't take the pause for a dead stream; with
-`MAGPIE_TRAE_DEBUG=1` each next ask's line says its `round=` and
-`wait_ms=`. **Not verified with a real enterprise seat**,
-nor how cleanly a model goes on from where it stopped.
+在 Trae CN 上，账号只被列出其套餐拥有的模型（0.2.61）。Trae 的列表把每个模型都列给每个账号，每个条目的 `display_contact_config` 说明可使用它的套餐（`access.data.identity_list`：Free 0、Pro 1、Pro+ 2、Ultra 3、Trial 4、Lite 5、Express 100），Trae 的 IDE 会把其余置灰；即使发问，Trae 也会以 1005 加 `extra` `{"plan":N}` 回答（一个 Lite 账号问 Kimi-K3.1-Pro，plan 5）。账号的套餐按 trae.cn 自己站点读取的方式读取，来自 credits 页的包（`ide_user_ent_usage`）：每个未隐藏且其 `product_type` 属于某个套餐的包（Express 100、Ultra 6、Pro+ 4、Pro 1、Lite 8、Free 0），最高的优先，其次是最近开始的；没有包就是 Free，额外购买的包（2、3、5、7、9）不算。某个模型的身份把该套餐排除在外时，它就不会出现在该账号的列表里，它的 Max 也一样。当页面读不到，或条目没有说明身份时，什么都不排除；企业席位的套餐不读取，企业模型也从不被排除。被 Trae 以套餐为由拒绝的模型会在该账号列表里排除 6 小时，或等到它的套餐读出来不同为止（#1501 的 glm-5.4）。Trae Global 的计费是另一个页面、它的套餐是另一张表，所以它的列表像以前一样整体提供。**未在每个套餐的真实账号上试过。**
 
-Since 0.2.53 an enterprise custom model whose detail carries a usable
-`custom_config` (provider `custom_openai_compatible`, `status` true,
-`auth_type` 0, an `ak`, and a `base_url` ending in `/chat/completions`) is
-not asked through `llm_utils_chat` at all: its chat goes straight to that
-`base_url`, as Trae CN 3.4.22's own client sends it (plugins#1366, the
-reporter's captures: 8274 and 12182 output tokens with `stop` on the
-same model that `llm_utils_chat` cuts at 2000). The request carries
-`Authorization: Bearer <ak>`, `X-Model-Provider`, `User-Agent: hertz`,
-the detail's `model_name` as `model`, the agent's `max_tokens` held to the
-detail's (the detail's when none is asked), the messages and tools as the
-agent sent them, and is always a stream with its usage; tool calls come
-back in OpenAI form. If the endpoint isn't reached, answers an error
-status, isn't a stream or a completion, or fails before writing anything,
-the request goes through `llm_utils_chat` as before; a 401 or 403 there
-keeps that model on `llm_utils_chat` until its list gives another `ak`.
-Any other `auth_type`, or a field missing, is `llm_utils_chat` too.
-**Not tried on a real enterprise seat.** A model with a `__max` model and
-a bigger `context_window_tokens.max` is listed again as its Max,
-`<id>-max` ("… (Max)"), with that window and the `__max` model's
-`max_tokens`; the two can come from different functions' lists (chat_v3
-can name the `__max` model, a SOLO list the windows). It asks the
-`__max` model through the function that names it, with `max_tokens` set
-and `user_message_context.model_info.prompt_max_tokens` the window less
-it, as Max mode does. The lists needn't agree on a model's *name*: chat_v3
-calls deepseek-v4.1-flash "DeepSeek-V4-Flash 正式版", as it once called
-DeepSeek-V4-Flash-Official, where the SOLO lists call it
-"DeepSeek-V4.1-Flash" (yetone/magpie#681). Trae's usage page books a
-request under the name of the list it was served through, so the plugin
-takes the name most of a model's lists give — the one Trae's own client is
-served under — and asks that model, and its Max, through a list carrying
-it. Trae renamed its official entries on 2026-10-09, leaving the name its
-lists mostly agree on the only thing that tells a misnamed entry apart.
+上下文（context）是对一个模型测过能在超过它 `dev` 预算的提示上服务的模型（yetone/magpie#5809 及其后续的全部测量都在 Trae CN 上；模型列在 `WIDENED` 里，Trae Global 的保持 `dev`），用列表的 `context_window_tokens.max` 作为基础条目的值，否则用 `dev`；`dev` 是 Trae 自己的 agent 询问时的预算，而在有该证据的模型上，超过它会被服务而不是拒绝。输出用 `__dev` 模型的 `max_tokens`（企业模型用其自身 detail 的，自 0.2.44 起）。这个 `max_tokens` 会随每次聊天发送，agent 的上限被限制在它以内，agent 没有指定时也发送它，正如 Trae 自己的客户端每个模型都发送其 `max_tokens`：不指定时，企业席位的回答恰好停在 2000 输出 token（0.2.43）。在 0.2.44 即使要求 `max_tokens` 4096 仍然如此，所以自 0.2.45 起企业模型的限制也放进 `enterprise_custom_hyper_params`（`max_tokens`、detail 的 `prompt_max_tokens`、`multimodal`），正是 Trae CN 3.4.22 自己的 agent task 放的位置 —— 从二进制读出，**未在真实企业席位验证**。Trae 以 "stop"（或无原因）结束、且用完了给它的每个 token 的回答 —— 发送的 `max_tokens`，或企业模型的 2000 —— 以 `finish_reason: "length"` 结束，让 agent 知道它被截断了。Trae 的 `completion_tokens` 计入推理，而 `max_tokens` 不限制推理，所以自 0.2.54 起只有在计数恰好等于该上限、或扣除推理后的部分达到上限时，回答才被视为在 `max_tokens` 处被截断（plugins#1503：GLM-5.3 对 `max_tokens` 16 回答的完整 "OK"，55 个 token 里 52 个是推理，却被发出为 `length`）。自 0.2.48 起，被这样截断的回答如果截在工具调用中（其 arguments 不是完整 JSON），不会作为调用发送：回答以 `length` 结束并带上调用之前的文本（plugins#1366，一个在 2000 处被截断的调用被作为 `tool_calls` 发出，agent 就停在那里）。截断回答中完整的调用仍作为调用发出；流只把 arguments 不完整的调用先扣留到答案结束。Trae CN 3.4.22 自己的 llm_utils_chat 请求里没有能解除 2000 的字段，所以自 0.2.49 起，一个写出了文本、没有完整调用、恰好被 Trae 截在 2000 的企业模型回答会被继续追问：同一请求、会话与 function，把目前的文字作为助手的轮次，再加一段简短的追问让它从停下的地方继续，`max_tokens` 用 agent 上限剩余的部分。各回答作为一个回答发出，无论是单次响应体还是流，usage 相加，结束取最后一个回答的。被截断的调用被排除，由下一个回答写出。当遇到完整调用、达到 agent 上限、16 个回答之后，或下一个询问失败时停止追问（此时回答以截断的 `length` 结束）。只有推理的被截断回答，或调用前什么都没写的，不会追问。自 0.2.50 起，之后某个回答被 Trae 截在模型推理或调用中、且自身无文本时也会追问，从早先回答写出的文本继续（推理模型被要求继续时会先重新推理，它的第 2 轮是 7683 个字符的推理，截在 2000 处），最多连续 3 个这样的回答。在下一个询问等待时，若流静默 2 秒就发一条 SSE 注释（`: keepalive`），免得 agent 把停顿当成死流；设 `MAGPIE_TRAE_DEBUG=1` 时每个追问的行会说明它的 `round=` 和 `wait_ms=`。**未在真实企业席位验证**，也不清楚模型从停下处接续的流畅程度。
 
-Reasoning: the models reason, and each entry of the account's list says
-which levels it takes — its `reasoning_effort_config`, with the options
-(`light`, `high`, `extra_high`) and the default. The request takes the same
-names as `reasoning_effort`, so a level an agent picks is sent as Trae
-spells it: the plugin offers each model's own levels as `variants`
-(`low`/`high`/`xhigh` for `light`/`high`/`extra_high`; `medium` and `max`
-keep their names where the entry names them). A model whose top level is
-`extra_high` and that names no `max` — TRAE CN's DeepSeek-V4.1-Flash,
-GLM-5.3 and Kimi-K3, 轻/高/极高 in Trae's app — is offered `max` too, sent
-as `extra_high` (as `xhigh` is): 极高 is that model's max, so in a magpie
-routing group it ranges up to max beside members that have one, and a
-group set to max sends it `extra_high`. An entry naming Trae's own `max`
-keeps it, with `extra_high` as `xhigh`. The plugin sends nothing
-for a level the model doesn't name, or for a model whose entry names none —
-Trae then serves it at its own default. An entry naming levels this map
-can't spell offers none, rather than being sent one Trae would reject. A
-request that wants levels for a model the list hasn't named reads the list,
-and that read is remembered for five minutes whether it produced an entry or
-not: a list that fails, or one that doesn't name the model, costs one read
-rather than one per request. (A read costs up to two 20s timeouts when Trae's
-list endpoint is slow, while the chat itself needs no list to answer.) A read
-in flight is shared, not skipped: requests that arrive together — a title
-request beside a session's first turn, subagents — ride the one read and all
-see what it named, so a Max asked that way is still sent under its base
-model's name rather than the agent's own `-max` id. The host's own catalog
-refresh rides the same read, so a refresh and a request never ask twice.
-A request's read swallows an expiry (the chat can still answer); the
-catalog's refresh raises it, so a lapsed account is still marked — including
-when the refresh merely rides a read a request started, which is why the lapse
-travels on the read's record instead of being thrown from it. The host's
-refresh is strict, so it reads again rather than serving a cached lapse: a
-re-sign-in is asked afresh instead of being told again that the account lapsed.
+自 0.2.53 起，如果企业自定义模型的 detail 带有可用的 `custom_config`（provider 为 `custom_openai_compatible`、`status` true、`auth_type` 0、有 `ak`、且 `base_url` 以 `/chat/completions` 结尾），它的聊天就完全不经过 `llm_utils_chat`：直接发往那个 `base_url`，正如 Trae CN 3.4.22 自己的客户端发送的那样（plugins#1366，报告者的抓包：在同一个模型上 `llm_utils_chat` 截在 2000，而它输出 8274 和 12182 个 token 并以 `stop` 结束）。请求携带 `Authorization: Bearer <ak>`、`X-Model-Provider`、`User-Agent: hertz`、detail 的 `model_name` 作为 `model`、agent 的 `max_tokens` 限制在 detail 的以内（没有要求时用 detail 的）、agent 发来的 messages 和 tools，且始终是带 usage 的流；工具调用以 OpenAI 形式返回。如果端点不可达、返回错误状态、不是流也不是 completion，或在写出任何内容之前失败，请求就照旧走 `llm_utils_chat`；其中若是 401 或 403，就让该模型保持走 `llm_utils_chat`，直到它的列表给出另一个 `ak`。其他 `auth_type`，或缺少某个字段，都走 `llm_utils_chat`。**未在真实企业席位验证。** 一个带有 `__max` 模型且 `context_window_tokens.max` 更大的模型会被再次列出为它的 Max：`<id>-max`（"… (Max)"），用那个窗口与 `__max` 模型的 `max_tokens`；两者可以来自不同 function 的列表（chat_v3 可以命名 `__max` 模型，而 SOLO 列表给出窗口）。它通过命名 `__max` 的 function 询问该 `__max` 模型，带 `max_tokens`，并把 `user_message_context.model_info.prompt_max_tokens` 设为窗口减它，正如 Max 模式所做。各列表不必在模型的*名字*上一致：chat_v3 把 deepseek-v4.1-flash 叫 "DeepSeek-V4-Flash 正式版"，正如它曾把 DeepSeek-V4-Flash-Official 这样叫，而 SOLO 的列表叫它 "DeepSeek-V4.1-Flash"（yetone/magpie#681）。Trae 的用量页按服务它的那个列表的名字记账，所以插件取模型多数列表给的名字 —— 也就是 Trae 自己的客户端被服务时的名字 —— 并通过带这个名字的列表询问该模型及其 Max。Trae 在 2026-10-09 重命名了它的官方条目，只留下多数列表一致的名字用来区分命名错误的条目。
 
-The entry kept for a model is the one the request is asked through, and so
-the one whose levels the request is held to, so the lists' disagreement
-about a model's levels matters: `computer_use_subagent`, for one, is named
-with `light`/`high` by `solo_agent` and `solo_agent_lite` and with none by
-`solo_work_lite`. The three signals that pick the entry — its `__dev`
-model, its not carrying another model's name, its carrying the name the
-lists agree on — decide first; of entries that tie on all three, one that
-names levels is kept, so a model Trae serves with levels is not left
-without them by a sibling entry that names none.
+推理：这些模型会推理，账号列表的每个条目都说明它接受的级别 —— 它的 `reasoning_effort_config`，带选项（`light`、`high`、`extra_high`）和默认值。请求用与 `reasoning_effort` 相同的名字，所以 agent 选的级别会按 Trae 的拼法发送：插件把每个模型自己的级别作为 `variants` 提供（`light`/`high`/`extra_high` 对应 `low`/`high`/`xhigh`；`medium` 和 `max` 在条目命名它们的地方保留原名）。一个最高级别为 `extra_high` 且未命名 `max` 的模型 —— TRAE CN 的 DeepSeek-V4.1-Flash、GLM-5.3 和 Kimi-K3，Trae app 里的 轻/高/极高 —— 也会提供 `max`，发送为 `extra_high`（与 `xhigh` 一样）：极高就是该模型的 max，所以在 magpie 的路由组里它和拥有 max 的成员一样可以升到 max，设为 max 的组会发给它 `extra_high`。命名了 Trae 自己的 `max` 的条目保留它，`extra_high` 作为 `xhigh`。插件对模型没有命名的级别、或条目没有命名任何级别的模型不发送任何东西 —— Trae 会用它自己的默认值服务。命名了这张映射表拼不出来的级别的条目什么都不提供，而不是发一个 Trae 会拒绝的级别。当请求想要某个列表尚未命名的模型的级别时，会读取列表，并且该读取会记住 5 分钟，无论是否产生了条目：一次失败的列表读取，或一个未命名该模型的列表，每次请求只花一次读取，而不是每次都读。（一次读取在 Trae 的列表端点很慢时最多花两个 20 秒超时，而聊天本身不需要列表也能回答。）进行中的读取是共享而不是跳过的：同时到达的请求 —— 会话第一轮旁边的标题请求、子代理 —— 都搭同一趟读取，并且都看到它命名的内容，所以这样询问的 Max 仍然以它基础模型的名字发送，而不是 agent 自己的 `-max` id。宿主的目录刷新也搭同一趟读取，所以一次刷新与一个请求从不问两次。请求发起的读取会吞掉过期（聊天仍可回答）；目录的刷新会抛出它，所以一个过期的账号仍会被标记 —— 包括刷新只是搭了请求发起的读取的情形，这就是为什么过期随时间记录在读取的记录上，而不是从它抛出。宿主的刷新是严格的，所以它再次读取，而不是提供缓存的过期：重新登录会得到新的询问，而不是被告知账号又过期了。
 
-Every model it lists also says it reasons in its `capabilities`
-(`reasoning: true`, with `toolcall`, `temperature`, `attachment` and the
-input and output modalities), the fallback list's own capabilities kept
-where it has an entry: magpie reads `capabilities.reasoning` alone for a
-model a plugin lists, and a model without it is shown as one that doesn't
-reason (0.2.4).
+为模型保留的条目，是询问该模型时所用的那个条目，因此也是请求受限于其级别的那个条目，所以各列表在模型级别上的分歧很重要：例如 `computer_use_subagent` 被 `solo_agent` 和 `solo_agent_lite` 命名为带 `light`/`high`，而 `solo_work_lite` 没有级别。选择条目的三个信号 —— 它的 `__dev` 模型、它不携带另一个模型的名字、它携带各列表一致的名字 —— 先决定；在三个信号都打平的条目中，保留命名了级别的那个，这样 Trae 用级别服务的模型不会因为一个没有级别的同族条目而失去它们。
 
-When no
-list can be read, the plugin uses the realm's own fallback list. Trae CN's
-`chat_v3` is known to serve GLM-5.2, GLM-5, Kimi K2.6, Qwen 3.7 Plus,
-DeepSeek V4 Pro and DeepSeek V4 Flash; Trae Global's serves GPT-5.4,
-Gemini 3 Flash, Kimi K2.5, MiniMax M2 and DeepSeek V3.2. The live list
-replaces either.
+插件列出的每个模型也在 `capabilities` 里声明它推理（`reasoning: true`，带 `toolcall`、`temperature`、`attachment` 以及输入输出模态），回退列表自己的 capabilities 在它有对应条目处保留：magpie 读取 `capabilities.reasoning` 来判断插件列出的模型，缺少它的模型会被显示为不推理（0.2.4）。
 
-### Trae CN's agent task (0.2.83)
+当一个列表都读不到时，插件使用该区服自己的回退列表。已知 Trae CN 的 `chat_v3` 服务 GLM-5.2、GLM-5、Kimi K2.6、Qwen 3.7 Plus、DeepSeek V4 Pro 与 DeepSeek V4 Flash；Trae Global 的服务 GPT-5.4、Gemini 3 Flash、Kimi K2.5、MiniMax M2 和 DeepSeek V3.2。实际列表会替换其中任何一个。
 
-From 2026-12-21 Trae CN answers 4011 to every `llm_utils_chat` of some
-accounts, on every model, device and function, while the official app keeps
-chatting on the same account. The app chats as a SOLO agent task,
-`POST /api/agent/v3/create_agent_task` on the billing host, and that task
-answered those accounts with 200 (plugins#2204). So when `llm_utils_chat`
-ends on a 4011, the same request is asked once of the task, as the account's
-15/64 chat device and the base model (never a Max's `-max` id; a model
-listed under a name of its own that ends in `-max`, such as `qwen4-max`, is
-asked under that name, 0.2.84). If it answers,
-that answer goes back, and the account's chats go to the task first for an
-hour, `llm_utils_chat` being asked again after that or as soon as the task
-fails. If the task refuses too with a 4011, a quota or sign-in code or a
-server error, the 4011 goes out as before. If it refuses the request itself
-(a code of its own, such as a 4001 for a model it doesn't take), that
-refusal goes out instead, with its code, as a 502 or Trae's own status and
-not a 429, and the account's chats still go to the task first (0.2.85).
+### Trae CN 的 agent task（0.2.83）
 
-A host still on 0.2.82 or older answers the same 4011: it needs this
-release or newer. Magpie holds a plugin's automatic update while requests
-keep going through the plugins (up to 12 hours); Update on the Plugins page
-is a user-asked update and is never held (plugins#2905).
+从 2026-12-21 起，Trae CN 对某些账号的所有 `llm_utils_chat`（不论模型、设备与 function）都返回 4011，而官方 app 在同一账号上仍能聊天。app 是以 SOLO agent task 的方式聊天：`POST /api/agent/v3/create_agent_task`（计费主机），而且这个 task 对那些账号返回 200（plugins#2204）。所以当 `llm_utils_chat` 以 4011 结束时，同一请求会以账号的 15/64 聊天设备与基础模型（绝不用 Max 的 `-max` id；以自身名字列出且以 `-max` 结尾的模型如 `qwen4-max` 就用那个名字，0.2.84）向 task 问一次。如果它作答，该回答就发回去，并且账号此后一小时的聊天都先走 task，一小时后或 task 一失败就再次询问 `llm_utils_chat`。如果 task 也以 4011、额度/登录码或服务器错误拒绝，4011 按原样发出。如果它拒绝的是请求本身（用它自己的码，如模型不被接受时的 4001），就把这个拒绝按其码作为 502 或 Trae 的状态而非 429 发出，账号的聊天仍先走 task（0.2.85）。
 
-The task's body is sealed as the client seals it: AES-256-GCM under the
-client's key with its first 8 bytes XORed with a random salt (sent hex as
-`X-Request-Pin`), the request time in seconds (`X-Requested-At`) as the
-additional data. The conversation goes as one prompt, the system's words at
-its top, the tools as an MCP server named `client`; a call comes back as
-`run_mcp` and is unwrapped to the tool the model called. Up to 0.2.95 the
-system's words went as an always-applied rule (`raw_rules`), which Trae
-leaves out when it is long: a contributor measured on Trae CN that 70,000
-characters arrived and 90,000 didn't, so a coding agent's system prompt, or
-Claude Code's auto-mode rules, never reached the model (plugins#3011,
-0.2.96).
+自 2026-12-26 起，task 的网关要求请求同时带 `X-Helios` 与 `X-Medusa` 两个头，缺少任一个就以 `4011 access_rejected [U002]` 拒绝，且发生在检查模型之前（plugins#2998）；0.2.93-credits.7 在 `v3Headers()` 里发送两者（任意值都行，但必须都有）。`llm_utils_chat` 即使带上它们仍被拒；积分路径就是 task。
 
-The task is an agent of Trae's own, whose prompt teaches the model Trae's
-built-in tools as well, so a model may call one that the agent asking never
-declared: `Task`, again and again, where DeepSeek Harness has `subagent`
-(0.2.89). A call to an undeclared name is read back as the declared tool it
-plainly is: the one whose name differs only in case or punctuation, if it
-takes the very same arguments (`Read` for `read`), or for `Task` the one tool
-that starts an agent knowing only its prompt (never a fork, and neither when
-there are two), `query` going to `prompt`. Trae's own agent type and reply
-language are left out where the tool has no place for them. Any other call,
-or one missing something the tool requires, goes on as the model made it.
-0.2.89 to 0.2.93 also ended a prompt with tools with a note naming them and
-telling the model to call one through `run_mcp`. 0.2.94 sends no such note:
-models were reported to read it as part of the conversation and repeat it in
-their reasoning, and it contradicted a client whose own prompt says to call
-its tools directly. DeepSeek Harness in PTC mode then kept making calls Trae
-refused, until the turn failed with `consecutive invalid tool call 5 times`
-(plugins#2956). The tools still go as the MCP server `client`, and a
-`run_mcp` call is still unwrapped.
+当请求对 task 来说过大时，task 会以 `4011 access_rejected [U001]` 回答，这是对那一个请求的拒绝而不是对账号的（一个 2.1 MB、328 轮的请求体被整体拒绝，而同一请求体裁到 41 轮则作答并扣了 credits）。在 0.2.93-credits.8 之前，该 4011 被当作席位自身的拒绝，会让这一轮的所有请求都去控制台席位池、不扣 credits。0.2.93-credits.8 只让那一个请求回落到控制台；下一个请求仍先问 task，账号也不被标记为已拒绝。
 
-Since 0.2.94 the task's answer is the client's own turn only (plugins#2965,
-#2966). The task runs its own loop in the same stream: a discovery step that
-loads the client's tools (`ToolSearch`, then `DeferExecuteTool`), sub-agents
-(events carrying `parent_agent_run_id`) and tools its cloud runs itself
-(`require_local_execution` false). Their thoughts and reasoning were read as
-the answer's, and their calls were passed to the client as calls to tools it
-never declared. `visible()` now drops the sub-agent events and holds a short
-thought after a user or tool step until the next `history` event says whose
-it is: a `ToolSearch` step's goes with its reasoning, a `DeferExecuteTool`
-step keeps only its thought text. Calls the cloud runs itself, calls to
-Trae's own loop tools (`ToolSearch`, `DeferExecuteTool`, `Agent`,
-`SendMessage`, `new_context`) and a `run_mcp` for another server than
-`client` aren't passed on. What is hidden was still written by the model and
-counted by Trae: it stays in the turn's usage. The reading is ported from
-trae2api-hub (MIT, see THIRD_PARTY_NOTICES.md). @michaelliunsky reports one
-turn on one Trae CN account in which 0.2.93 passed on 1,048 characters of
-the discovery step's reasoning and this reading none; we tried it on
-recorded and made-up streams only.
+这个单请求回落会通过控制台本身读取控制台的模型列表（0.2.93-credits.9）：账号缓存的列表是消费网关的，其小写 id 会被控制台以 `4001 param invalid` 拒绝，所以在 credits.9 之前回落时用消费网关的拼写发出并失败。
 
-A declared tool is now labelled with its own name (`full_label`, the name
-the model sees when it discovers the client's tools), which is the name the
-flattened history's calls carry. Only a declared tool named as one of Trae's
-loop tools (`Agent` and `SendMessage` in Claude Code, `new_context` in
-Codex) is labelled `client_<name>`, and a call by that label reaches the
-declared tool. Before, every tool was labelled `client_<name>`, a different
-name from the one the prompt and history gave (plugins#2956, #2966). A bare
-`Agent` or `SendMessage` is the client's too when the request declares that
-tool, the call has arguments it takes and the turn makes no other call.
+0.2.97-credits.11 把本 fork 的基线移到上游 0.2.97：0.2.93-credits.10 已包含的 0.2.94–0.2.96 修复，加上 0.2.97 对带 `access_rejected` 的 4011 的处理（plugins#2998）：返回 429 并带 `Retry-After: 1800`，说明 Trae CN 拒绝的不是来自其自家 app 的请求，这不是限流，重新登录或换账号也没用。
 
-A model may also write its call as the answer's text (plugins#2962). It is
-read as the chat path reads one, as the text streams: a call in DeepSeek's,
-Anthropic's, Qwen's or Trae's own tags becomes a call, one in a code fence,
-in backticks or in a block quote stays text, and so does a plain `<invoke>`
-of a tool the request doesn't declare, and everything when the request has
-no tool to call. A whole call of a declared tool written out with none of
-those marks round it can't be told from a real one, and is taken as one.
+0.2.102-credits.12 把基线移到上游 0.2.102（0.2.98–0.2.102：Trae CN 的 v5 通道、v5 图片与提示适配、v5 结算用量、v5 思考/工具重试以及控制台 v5 上的企业自带模型，外加有界的 `$ref` schema 处理）。积分优先保留其开关与用量窗口，且当消费网关以 401 1001 拒绝列表读取时，模型列表读取会回落到席位的控制台。0.2.102-credits.13 让积分优先企业席位也能使用 v5，并把控制台拼写的 `DeepSeek-V4.1-Flash-1214` 映射到 v5 在 `api5-normal` 上期望的消费网关拼写，修复 500 `5900000` 的同时仍扣 Credits。同一个拼写也会在积分优先启用时向 magpie 暴露，使企业席位从控制台获得的列表与个人账号从消费网关获得的列表在路由中匹配。0.2.102-credits.15 反向移植 PR #3054 的 5900000 兜底：积分优先企业席位先请求 v5 的计费主机（消耗 Credits），只有计费主机对所有函数都以 5900000 拒绝时，本轮才回落到控制台 v5（席位池）；该拒绝会记住一小时，避免后续每轮重复尝试全部七个函数。
 
-Users reported on 2026-12-26 that Trae CN answers 4011 to the task as well.
-0.2.94 doesn't change that.
+仍停留在 0.2.82 或更旧版本的主机也会对同一 4011 作答：它需要此版本或更新。magpie 会在请求仍经插件进行时搁置插件的自动更新（最多 12 小时）；插件页上的 Update 是用户主动发起的更新，从不被搁置（plugins#2905）。
 
-Trae Global and enterprise seats don't use it.
+task 的请求体像客户端那样封口：使用客户端密钥的 AES-256-GCM，其前 8 字节与随机 salt 异或（以十六进制放在 `X-Request-Pin` 里），请求时间（秒）作为附加数据放在 `X-Requested-At` 里。对话作为一段 prompt 发出，系统的话在最前面，工具作为名为 `client` 的 MCP 服务器；调用以 `run_mcp` 形式回来，并被解包成模型调用的工具。直至 0.2.96，系统的话是作为始终应用的规则（`raw_rules`）发出的，而 Trae 在它过长时会丢弃（70,000 字符能到达，90,000 不行），所以编码 agent 的系统提示从未到达模型（plugins#3011）；0.2.93-credits.10 像 0.2.96 那样把它们放在 prompt 顶部。task 是 Trae 自家的 agent，它的提示也教模型使用 Trae 的内置工具，所以模型可能调用请求方从未声明的工具：一次一次地调用 `Task`，而 DeepSeek Harness 只有 `subagent`（0.2.89）。对未声明名字的调用会被读回为它显然就是的那个已声明工具：名字只差大小写或标点的那个（若它接受完全相同的参数，例如 `read` 的 `Read`），或对 `Task` 则是只知道 prompt 就启动 agent 的那个工具（永远不是 fork，且有两个时都不是），`query` 对应到 `prompt`。Trae 自己的 agent 类型与回复语言会在工具没有对应位置时被去掉。任何其他调用，或缺少工具必需内容的调用，按模型给出的原样发送。
 
-The task takes an image only uploaded, so the plugin uploads it first, as the
-same account (0.2.92, plugins#2836): `get_resource_upload_url` on the billing
-host says where, the bytes are PUT there with the key it gave, and
-`commit_resource_upload_result` says it is there. The task is then asked with
-the image's id, and the prompt says `[Image #N]` where the image stood. That
-is done for the user's newest images, which stay through the tool calls made
-for them, and for those that came since the model last spoke, a tool's result
-too; any earlier one goes as a placeholder line. An id is kept an hour, so an
-image sent again isn't uploaded again. Only a PNG, JPEG, WebP or GIF sent
-inline is uploaded. A turn that asks about an image given as a link, or whose
-upload fails or takes over 30 seconds, is left to `llm_utils_chat` as before,
-and the account's other chats still go to the task first. The calls are those
-of the MIT-licensed trae2api-hub, tried on two accounts by @changjun-zheng;
-**this plugin's own code hasn't been tried on a real account**.
-The task may answer one turn with several calls to the model, each with a
-`token_usage` of its own whose prompt holds what the turn has written so far.
-The turn's prompt, and what the cache read of it, are the first call's; its
-reply and reasoning are all the calls' together (plugins#2860, 0.2.88; the
-last call's alone went on before).
-The task's stream always says nothing was read from the cache. What a turn
-really read, and its credits, are in Trae's session usage under the task's own
-random session id, so the plugin reads them there once the answer is done,
-waiting up to 3 seconds for them (0.2.93, plugins#2904, measured by @Xzz13: 99%
-from the cache on a second turn). A turn of several calls is booked there with
-all their prompts, so its cache is taken at the first prompt's share.
-`MAGPIE_TRAE_DEBUG=1` logs each task asked, how it answered and how its reply
-ended.
+直至 0.2.93，带工具的 prompt 最后还会有一段说明，列出这些工具并告诉模型通过 `run_mcp` 调用。模型会把它当作对话的一部分读进去，并重复在推理里，而且它与自身提示要求直接调用工具的客户端相矛盾：DeepSeek Harness 在 PTC 模式下不断发出 Trae 拒绝的调用，直到该轮以 `consecutive invalid tool call 5 times` 失败（plugins#2956）。0.2.93-credits.10 像 0.2.94 那样不再发送这段说明。已声明的工具用它自己的名字（`full_label`）标记；只有被命名为 Trae 自身循环工具之一（`ToolSearch`、`DeferExecuteTool`、`Agent`、`SendMessage`、`new_context`）的工具才会得到 `client_` 前缀，所以模型会用 prompt 和历史里给出的名字来调用。并且 task 的回答只取客户端自己的轮次（plugins#2965、#2966）：子 agent 的事件（`parent_agent_run_id`）、`ToolSearch` / `DeferExecuteTool` 发现步骤，以及 Trae 云自己运行的工具（`require_local_execution` 为 false）都被排除，写成回答文本的调用会像聊天的那样被读取（plugins#2962）。这套读取移植自 trae2api-hub（MIT，见 THIRD_PARTY_NOTICES.md）。
+Trae Global 与企业席位不使用它（积分优先下的 Trae CN 席位在消费网关上聊天，其 4011 会像个人账号那样询问 task；关闭积分优先时不使用 task）。
 
-### Trae CN's v5 channel (0.2.98)
+task 只接受已上传的图片，所以插件会先上传，以同一账号进行（0.2.92，plugins#2836）：计费主机上的 `get_resource_upload_url` 告诉它传到哪，字节用其给出的密钥 PUT 到那里，然后 `commit_resource_upload_result` 确认它已在那里。随后 task 用图片 id 被询问，prompt 在图片原来所在处写 `[Image #N]`。这对用户最新的图片执行，且会在为它们发起的工具调用期间保留，也覆盖模型上次说话之后新增的图片（包括工具结果里的）；更早的图片则作为占位行。id 保留一小时，所以再次发送的图片不会被再次上传。只有内联发送的 PNG、JPEG、WebP 或 GIF 会被上传。以链接给出图片的轮次，或上传失败/超过 30 秒的轮次，照旧留给 `llm_utils_chat`，账号的其他聊天仍先走 task。这些调用来自 MIT 许可的 trae2api-hub，由 @changjun-zheng 在两个账号上试过；**本插件自己的代码未在真实账号上试过**。
+一轮中 task 可能用多次模型调用来回答，每次有自己的 `token_usage`，其 prompt 包含本轮已写的内容。该轮的 prompt 及其中读到的缓存取第一次调用的；回复与推理是所有调用合并的（plugins#2860，0.2.88；此前只取最后一次调用的）。task 的流总是说没有从缓存读取。本轮实际读到的和它的 credits 在 Trae 以 task 自己的随机 session id 记的会话用量里，所以插件在答案完成后去那里读，最多等 3 秒（0.2.93，plugins#2904，由 @Xzz13 测得：第二轮有 99% 来自缓存）。多次调用的轮次在那里按所有 prompt 合并记账，所以它的缓存按第一次 prompt 的份额计。设 `MAGPIE_TRAE_DEBUG=1` 会记录每个询问的 task、它如何回答以及回复如何结束。
 
-From 2026-12-26 04:41 CST Trae CN answers 4011 `access_rejected [U002]` to
-both v3 endpoints — `llm_utils_chat` and `create_agent_task` — on every
-account reported (plugins#2998), while its own app keeps chatting on the same
-account. The 3.4.44 app chats on `POST /api/agent/v5/generate` (the billing
-host `api5-normal.mchost.guru`), with its body sealed as the agent task's
-is: AES-256-GCM under the client's key, its first 8 bytes XORed with a
-random salt sent hex as `x-request-pin`, a 12-byte nonce, the request time
-(`x-requested-at`, seconds) as the additional data, and the body
-`base64(nonce || ciphertext || tag)`. v5 takes no `X-Helios` / `X-Medusa`;
-it checks the app version headers (`3.4.44`, code `20261222`) — a wrong pair
-is `500 5900000`.
+task 隶属于它的 `conversation_id`，Trae 会结束一个与同一 id 上另一个 task 重叠的 task，且无话可说 —— 一个没有文本的 502，magpie 会重试或换另一个账号。所以插件让同一会话的 agent task 一个接一个执行，不同会话与账号仍并行。一个在等待轮次时被取消的 task 不会卡住队列，且封口请求体在等待之后才构造，所以它的 `X-Requested-At` 是发送时刻，而不是入队时刻。
 
-So a `trae-cn` chat is now asked on v5 first (`v5bridge.mjs`); the
-conversation goes as one user message in an agent-run envelope captured
-from the 3.4.44 app (`v5template.json`; the account, prompt, time, model and
-tools are filled in per request). `reasoning_effort_level` takes `light` /
-`high` / `extra_high` for low/minimal, medium/high and max/xhigh; the
-client's tools go as the MCP server `client`'s deferred tools, which the
-model loads through `ToolSearch` and calls through `DeferExecuteTool`. The
-bridge answers each `ToolSearch` round itself and continues the turn with
-the stream's `context_id` and `history_id_list`, and unwraps the calls as
-the task's are (0.2.98). Text and reasoning reach the agent as their deltas
-arrive. A round that reasoned and stopped with no answer text and no tool call
-is asked again on the same conversation with a follow-up user message, at most
-three times (0.2.100), instead of ending as an empty reply. With tools
-declared, the prompt ends with the two-step `ToolSearch` -> `DeferExecuteTool`
-form: v5 refuses a tool called by its bare name without a `tool_call_delta`
-(only a `Tool's name X is not available in given tool list` result in the next
-history, finish `tool_calls`), which reached the agent as a stop with no tool
-call. A round refused that way, or a `tool_calls` finish with no call parsed,
-is asked again on the same context with that reminder, at most twice (0.2.100).
-A model can also write those two calls in its text, as `<tool_call>`, `<invoke>`
-or DeepSeek's blocks or as the prompt shows them (`1. ToolSearch({…})`). They
-are read as the calls they are: a written `ToolSearch` is answered on the same
-context like a native one and a written `DeferExecuteTool` is unwrapped, unless
-the request declares a tool of that name. Before, the client was handed a
-`ToolSearch` it doesn't have (#3103, 0.2.108). A model that writes only the
-search three times ends as an error. In a code block or inside a sentence the
-prompt's form stays text. The v3 agent task unwraps a written
-`DeferExecuteTool` too, and drops a written call to another of Trae's own loop
-tools, as it does a native one.
-v5 routes by the agent the request is asked as (`solo_agent`, `chat_v3`,
-`solo_work_lite`, …): a model the request's function refuses with `500 5900000`
-is asked as the next function that lists it, `solo_agent` first. A host that
-answers `404` to `v5/generate` still gets its v3 `llm_utils_chat`, and isn't
-asked on v5 again in that turn.
+### 卡死的 conversation_id（0.2.91，回移）
 
-An enterprise's built-in model (`config_source` 2) is in its tenant's list,
-which `api5-normal` doesn't have. It is asked on v5 of the seat's console
-(`console.enterprise.trae.cn`) by its bare `config_name`, with
-`config_source: 2`, `is_custom_model: true` and its `provider` on the agent;
-asked as a preset it was `500 5900000` through every function (#3042,
-0.2.101). A preset on the same seat is asked as before. A refusal names the
-host v5 was asked on.
+Trae CN 的 4011 可能属于某个 `conversation_id` 而非账号：同一个 id 在所有账号上都被拒绝，而新的 id 在同一账号上能回答（shuishuipingan/trae2api-hub#39，plugins#2836、#2409）。当 4011 结束了 Trae CN 聊天的每个 function、设备以及 agent task 时，插件会在同一账号上用轮换后的 `conversation_id` 把整个聊天再问一次，并在插件进程里记住那个 id，供该聊天后续轮次使用，这样它们不会再回到卡死的那个。第二次 4011 按原样报告：没有第三次询问，且 HTTP 429 永不轮换。对 Trae 而言轮换后的 id 是新会话，所以它的 prompt 缓存前缀和用量行会从头开始。
 
-The tools a request offers are the ones it declares, only the named one when
-`tool_choice` names it, and none with `"none"`. A `DeferExecuteTool` call for
-a name that isn't declared goes back to the agent under that name, never as
-a tool with a similar one. `max_tokens` isn't sent on v5.
+积分优先的企业席位也会轮换：它的消费网关 `llm_utils_chat` 返回 4011 `access_rejected`，而积分路径是 agent task，所以 task 的 4011 会被轮换并再次询问 task，之后席位才回落到控制台的席位池。实际上只有轮换后的 task 也被拒时（或席位在本轮已被标记为拒绝），才会到达控制台席位池。
 
-A `tool_call_delta` piece can also be its own JSON object whose arrays are
-index-aligned diffs (`{}` placeholders for items already sent before the one
-still being written, string fragments for that one). `mergeV5Value` merges
-arrays by index rather than replacing them, so an `AskUserQuestion` call keeps
-every question and option (whole, not left with `{}` placeholders) and a
-multi-name `ToolSearch` keeps every name in `tool_names` (#3075, 0.2.105).
+企业席位的登录常常不带 uid 或 name（它的控制台登录把两者都留空）。此时会话 id 与按账号隔离的状态所依据的账号取自 token 自己的 id（或 `user_id` / email），否则取席位的设备，这样两个企业席位不会再共用一个 conversation_id —— 或一个轮换后的 id，后者被第二个席位使用时 Trae 会返回 4011。
 
-Pictures go up to Trae's store as the agent task's do (above), once a turn,
-and the message names them by id. When one can't go up, none is sent and the
-text says at each place that there was an image the model can't see.
+### Trae CN 的 v5 通道（0.2.98）
 
-A turn that makes no progress for 120 s — only `progress_notice` or silence —
-ends with a `400` `V5_STALL` instead of holding the request open;
-`MAGPIE_TRAE_V5_STALL_MS` overrides the wait. Two hidden entries,
-`Doubao_1_6` and `doubao-for-auto`, are aliases of `Doubao-Seed-Code` and
-are asked as it; seven hidden entries that are not chat models (auto-routing
-channels and sub-agent models) are no longer listed.
+自 2026-12-26 04:41 CST 起，Trae CN 对所有报告的账号（plugins#2998）在两个 v3 端点 —— `llm_utils_chat` 与 `create_agent_task` —— 上都返回 4011 `access_rejected [U002]`，而它自己的 app 在同一账号上仍能聊天。3.4.44 的 app 在 `POST /api/agent/v5/generate`（计费主机 `api5-normal.mchost.guru`）上聊天，请求体与 agent task 一样封口：客户端密钥的 AES-256-GCM，其前 8 字节与随机 salt 异或后以十六进制放在 `x-request-pin`，12 字节 nonce，请求时间（`x-requested-at`，秒）作为附加数据，请求体是 `base64(nonce || ciphertext || tag)`。v5 不需要 `X-Helios` / `X-Medusa`；它检查 app 版本头（`3.4.44`，code `20261222`）—— 版本对不上就是 `500 5900000`。
 
-v5 compacts a prompt past ~190k input tokens, and refuses with `4026` "no
-consumed history prefix available for compaction" when the request has no
-server-side history — as a flattened v5 turn never has. The bridge keeps a
-flattened prompt under 180k input tokens (`MAGPIE_TRAE_V5_INPUT_TOKENS`
-overrides it): the oldest turns are dropped, the first message kept beside
-the newest unless it alone takes a quarter of the room, and a single message
-over the budget keeps its tail beside the system's text. The model is told that earlier messages, or
-the start of the message, were omitted. `4026` answers `400`, not a retried
-`502`.
+所以现在 `trae-cn` 的聊天首先在 v5 上询问（`v5bridge.mjs`）；对话作为一条 user 消息放进从 3.4.44 app 捕获的 agent-run 信封（`v5template.json`；账号、prompt、时间、模型和工具按请求填入）。`reasoning_effort_level` 接受 `light` / `high` / `extra_high`，分别对应 low/minimal、medium/high 与 max/xhigh；客户端的工具作为名为 `client` 的 MCP 服务器的延迟工具发送，模型通过 `ToolSearch` 加载并经 `DeferExecuteTool` 调用。bridge 自己回答每个 `ToolSearch` 轮次，并用流里的 `context_id` 与 `history_id_list` 继续该轮，并按 task 的方式解包调用（0.2.98）。文本与推理作为它们的 delta 到达时即传给 agent。一个只推理并以无回答文本、无工具调用结束的轮次，会在同一会话上用一条后续 user 消息再问一次，最多三次（0.2.100），而不是作为空回答结束。声明了工具时，prompt 以两步的 `ToolSearch` -> `DeferExecuteTool` 形式结尾：v5 会拒绝没有 `tool_call_delta` 的裸名工具调用（只在下一个历史里返回 `Tool's name X is not available in given tool list`，finish 为 `tool_calls`），它会以无工具调用的停止到达 agent。以那种方式被拒的轮次，或 finish 为 `tool_calls` 却未解析出调用的轮次，会在同一上下文带上该提醒再问一次，最多两次（0.2.100）。v5 按请求所代表的 agent（`solo_agent`、`chat_v3`、`solo_work_lite` 等）路由：被请求的 function 以 `500 5900000` 拒绝的模型，会按下一个列出它的 function（`solo_agent` 优先）询问。对 `v5/generate` 返回 `404` 的主机仍会得到它的 v3 `llm_utils_chat`，并且该轮不再在 v5 上询问。
 
-A v5 turn carries `token_usage` like the task's, and its settled record is read
-too, by the turn's own `user_message_id`: its `conversation_id` is made fresh
-for every request, so it names no record. That record is where the turn's
-cache read and credits are — v5's `token_usage` answers
-`cache_read_input_tokens` 0 while Trae bills the turn at its cache price — so
-the hit rate and the credits a v5 turn reports come from the record, as
-v3's do (0.2.99).
+企业的自带模型（`config_source` 2）在其租户列表里，而 `api5-normal` 没有。它会通过席位控制台的 v5（`console.enterprise.trae.cn`）用其裸 `config_name` 询问，带 `config_source: 2`、`is_custom_model: true` 以及在 agent 上的 `provider`；以预设身份询问时，它在每个 function 上都是 `500 5900000`（#3042，0.2.101）。同一席位上的预设模型照旧询问。拒绝会指出 v5 是在哪个主机上询问的。
 
-A model the plugin's list gives the Max window — a `-max` variant, or a base
-entry measured serving it (`WIDENED`) — is asked in it: the agent's
-`mode_type` 2, and `after_compaction: true` so v5 doesn't compact a
-conversation it has no history for; its flattened prompt may then use up to
-520k estimated tokens instead of 180k (at 0.4 a character that stays under
-v5's 1,500,000-character single-message cap, `4044`). Measured on
-deepseek-v4.1-flash-1214-max: 473,682 prompt tokens answered in one request,
-and 291,020 for a 1.5M-character prompt earlier.
+请求提供的工具就是它声明的那些，`tool_choice` 指定时只有指定的那个，带 `"none"` 时没有。对未声明名字的 `DeferExecuteTool` 调用会以那个名字原样回到 agent，绝不作为名字相近的工具。v5 不发送 `max_tokens`。
 
-A conversation's v5 context is kept between turns: the bridge remembers the
-stream's `context_id` and `history_id_list` per conversation (in memory, 30
-minutes, the 64 most recent; keyed by account, conversation, model, function
-and Max flag) and asks the next turn as a continuation — the trailing tool
-results as `tool_results`, or the new user message as `user_message` —
-instead of flattening the whole transcript again. A continuation is taken
-only when the transcript still matches what the context was built from (a
-digest of the system/developer messages, the turns already sent and the
-declared tools), when the turn in between is the reply the model gave (its
-text and tool calls), when every tool result answers a call of that reply
-and every call has its result, and when what is new carries no picture;
-otherwise the turn starts fresh. The context stays on Trae's side and grows past one request's
-budget: 220k -> 437k -> 655k -> 872k prompt tokens were answered in a row on
-one conversation. ~1.09M ends `compaction_required`: the stored context is
-dropped and the turn answers `400` (`V5_COMPACTION_REQUIRED`), so the client
-compacts instead of being handed a quietly truncated transcript. A
-continuation the server no longer knows (an error before any output, or a
-non-2xx) is asked again with the whole transcript; a turn that starts fresh
-starts the conversation's state over, so no old history ids are carried on.
-A `history` entry with `replaces_history_ids` drops those ids from the list.
+图片会像 agent task 那样上传到 Trae 的存储（上文），每轮一次，消息用 id 引用它们。当某张无法上传时，一张都不发送，并在文本中每个位置说明有一张模型看不到的图片。
 
-A turn the client cancels mid-stream (the request's signal aborts before
-the turn completed) sends `POST /api/agent/v5/stop` with the stream's
-`context_id` and `action: "cancel"`, so v5 doesn't keep generating (and
-billing) the run on its side.
+一轮若 120 秒没有进展 —— 只有 `progress_notice` 或静默 —— 会以 `400` `V5_STALL` 结束，而不是让请求一直挂着；`MAGPIE_TRAE_V5_STALL_MS` 可覆盖该等待时间。两个隐藏条目 `Doubao_1_6` 与 `doubao-for-auto` 是 `Doubao-Seed-Code` 的别名，按后者询问；七个非聊天模型的隐藏条目（自动路由通道和子代理模型）不再列出。
 
-With tools declared, the reasoning of a ToolSearch round is held back and
-dropped when the round only searched (as the agent task's `visible()` does);
-a round that answers or makes the client's call sends its reasoning, and a
-long or slow stream (4096 characters, 2 s) goes out at once. Events carrying
-`parent_agent_run_id` are another run's and are skipped.
+v5 会在 prompt 超过约 190k 输入 token 时压缩它，并在请求没有服务器端历史时以 `4026` "no consumed history prefix available for compaction" 拒绝 —— 被展平的 v5 轮次从来没有这种历史。bridge 让展平后的 prompt 保持在 180k 输入 token 以下（`MAGPIE_TRAE_V5_INPUT_TOKENS` 可覆盖）：最旧的轮次被丢弃，保留第一条消息与最新的消息，除非第一条自己就占了四分之一的空间；单条消息超过预算时保留其尾部与系统文本。模型会被告知较早的消息或消息的开头被省略。`4026` 回答 `400`，而不是重试的 `502`。
 
-### When an ask doesn't become an answer
+v5 的一轮像 task 的那样带 `token_usage`，其结算记录也按该轮自己的 `user_message_id` 读取：它的 `conversation_id` 每个请求都是新生成的，因此指不到任何记录。缓存读取和 credits 就在那条记录里 —— v5 的 `token_usage` 在 Trae 按缓存价格计费时仍回答 `cache_read_input_tokens` 为 0 —— 所以 v5 一轮报告的命中率与 credits 来自记录，正如 v3 的那样（0.2.99）。
 
-An ask that never becomes an answer is asked again, up to three asks
-(0.2.74). That is the fetch throwing before it reaches Trae (no route, a
-connection reset, a socket closed under it), Trae's own edge answering
-502/503/504, or the answer's stream staying quiet through its head wait
-before writing a single event. None of the three is a word about the account
-or the model; all three come and go on Trae's side. The waits between asks
-are 400 ms and 1200 ms, with a little jitter so two agents that met one
-failure don't come back on the same millisecond, and the agent cancelling the
-turn cuts them short.
+### 一次询问没能成为回答时
 
-The retried ask is the same request — same `session_id`, same tools, same
-pictures — so Trae reads the attempts as one conversation. That is why it is
-asked again rather than started over: a fresh `session_id` per attempt is
-what Trae's usage detail shows as extra rows, and what its rate limit counts
-against the account. A 429 is never asked again: that is the account's own
-rate limit, and coming back at it is what builds the run of 4011 that the
-plugin reports as a long refusal rather than a short one.
+没能成为回答的询问会再次被问，最多三次询问（0.2.74）。这包括 fetch 在到达 Trae 之前抛出（无路由、连接被重置、socket 在下被关闭）、Trae 自己的边缘返回 502/503/504，或回答的流在写出第一个事件之前一直静默超过其头部等待。这三者都不是关于账号或模型的话；三者在 Trae 侧都有来有去。两次询问之间的等待是 400 毫秒和 1200 毫秒，带一点抖动，免得两个 agent 遇到同一失败后在同一个毫秒回来，且 agent 取消该轮会截断这些等待。
 
-An ask whose stream wrote its first event is never asked again. From there
-the agent is reading one answer, and a second copy is that answer twice — and
-a turn Trae bills twice — while half a reply followed by a whole one is worse
-than the break. A break after that point ends the stream with its error and
-`[DONE]`, as a failed reply always has.
+重试的询问是同一请求 —— 同一 `session_id`、同一工具、同一些图片 —— 所以 Trae 把各次尝试读作同一个会话。这正是它再次被问而不是从头开始的原因：每个尝试一个新 `session_id` 会让 Trae 的用量详情显示额外行，并让它的限流按账号计数。429 永不再次询问：那是账号自己的限流，再回来正是构建那次长串 4011 的原因，插件会把那段长串报告为长期拒绝而非短暂拒绝。
 
-Two waits bound a body that stays open with nothing in it, which was
-otherwise a turn that never ended: `MAGPIE_TRAE_STREAM_HEAD_MS` (300000) for
-the answer to start, and `MAGPIE_TRAE_STREAM_IDLE_MS` (120000) between events
-once it has started. The answer to start is two waits of that length, one
-after the other: the headers (on the request itself, since no read of a body
-can see headers that never come; a cut reply's next ask is held to this too)
-and then the first event. The header wait is over the moment the headers are
-in — an early `token_usage` inside it is followed by the answer under this
-same length again, so a body that has started is not cut by a timer meant for
-headers that never came. Only a wait that runs out before anything was read
-is asked again: one that runs out after an event — a `token_usage` on its
-own, say, which the first read goes past — ends the turn saying "the answer
-stopped", and a break after the answer started ends it as it always has. A
-wait that runs out lets the connection go. 0 turns either off, and the answer
-is then read to its own end as before.
-`MAGPIE_TRAE_ASK_TRIES` (3) bounds the asks; 1 turns the retries off. With
-`MAGPIE_TRAE_DEBUG=1` each retried ask's line says what became of the one
-before it.
+已经写出第一个事件的询问永不再次询问。从那时起 agent 在读一个回答，第二个副本就是同一个回答两次 —— 也就是 Trae 计费两次的一轮 —— 而半截回复后跟一个完整回复比中断更糟。该点之后的断裂以它的错误与 `[DONE]` 结束流，正如失败的回复一贯如此。
 
-## Renewal
+有两个等待约束一个保持打开却没有任何内容的响应体，否则那一轮永远不会结束：`MAGPIE_TRAE_STREAM_HEAD_MS`（300000）用于等待回答开始，`MAGPIE_TRAE_STREAM_IDLE_MS`（120000）用于等待它开始后事件之间的间隔。等待回答开始是两个该长度的等待，一前一后：等待头（在请求本身上，因为没有对响应体的读取能看到永不来的头；截断回复的后续询问也受此约束），然后等待第一个事件。头等待在头进来的那一刻结束 —— 在它之内到达的早期 `token_usage` 会在同一个长度的限制下继续等回答，所以已经开始写出内容的响应体不会被一个本为永不来的头设置的计时器切断。只有什么都还没读到就耗尽的等待才会再次询问：在某个事件之后耗尽的等待 —— 例如单独一个 `token_usage`，第一次读取会越过它 —— 会以 "the answer stopped" 结束该轮，而回答开始后的断裂照旧结束。耗尽的等待会松开连接。设为 0 则两者都关闭，回答像以前那样读到自己的结尾。`MAGPIE_TRAE_ASK_TRIES`（3）限制询问次数；1 关闭重试。设 `MAGPIE_TRAE_DEBUG=1` 时，每个重试询问的行会说明之前那次的结果。
 
-Trae CN (since 0.2.3) renews the JWT as its clients do, bound to the
-account's device:
+## 续期
 
-- **Where:** `POST api.trae.cn/trae/api/v3/oauth/ExchangeToken`, with the
-  refresh token, the device (`DeviceInfo`: its id, machine id and public
-  key) and a `DeviceProof`.
-- **The device key:** an ECDSA P-256 key pair made for each account at
-  sign-in (or at the first renewal of one signed in before 0.2.3), kept
-  with the sign-in.
-- **The proof:** the key's ECDSA-SHA256 signature (base64) of
-  `POST\n/trae/api/v3/oauth/ExchangeToken\n{ClientID}\n{RefreshToken}\n{Timestamp}\n{Nonce}`.
-- **As whom:** TRAE SOLO CN (`en1oxy7wnw8j9n`, `SOLO_PC`) first, then
-  Trae CN's IDE (`ono9krqynydwx5`, `IDE_PC`).
-- **The refresh token:** kept; this renewal doesn't spend it.
+Trae CN（自 0.2.3 起）像它的客户端那样续期 JWT，并绑定账号的设备：
 
-A token the sign-in page gives is renewed this way at once. When Trae
-turns the device-bound renewal away, the plugin renews as before 0.2.3.
+- **位置：** `POST api.trae.cn/trae/api/v3/oauth/ExchangeToken`，带 refresh token、设备（`DeviceInfo`：其 id、machine id 和公钥）与 `DeviceProof`。
+- **设备密钥：** 每个账号在登录时为它生成的 ECDSA P-256 密钥对（对 0.2.3 之前登录的账号则在第一次续期时生成），与登录一起保存。
+- **证明：** 该密钥的 ECDSA-SHA256 签名（base64），签的是 `POST\n/trae/api/v3/oauth/ExchangeToken\n{ClientID}\n{RefreshToken}\n{Timestamp}\n{Nonce}`。
+- **以谁的身份：** 先 TRAE SOLO CN（`en1oxy7wnw8j9n`、`SOLO_PC`），再 Trae CN 的 IDE（`ono9krqynydwx5`、`IDE_PC`）。
+- **refresh token：** 保留；这次续期不消耗它。
 
-Trae Global, and Trae CN as a fallback, renew at the realm's auth host's
-`/cloudide/api/v3/trae/oauth/ExchangeToken` (`api.trae.cn`,
-`growsg-normal.trae.ai`). There Trae issues a new refresh token each time
-and spends the old one, so only one renewal runs at a time.
+登录页给的 token 会立即以这种方式续期。当 Trae 拒绝绑定设备的续期时，插件按 0.2.3 之前的方式续期。
 
-magpie renews the JWT ten minutes before it ends (`refreshLead`) through
-`auth.refresh`. Each request also checks it, two minutes before the end, for
-OpenCode.
+Trae Global，以及作为回退的 Trae CN，在区服的 auth 主机（`api.trae.cn`、`growsg-normal.trae.ai`）的 `/cloudide/api/v3/trae/oauth/ExchangeToken` 续期。那里 Trae 每次发放新的 refresh token 并消耗旧的，所以同一时间只运行一次续期。
 
-**The refresh token's own end (0.2.68).** A lapse exactly at the JWT's
-14-day end fits a refresh token that ends sooner, and it fits just as well a
-refresh token another client's renewal ended — which only shows when magpie
-first renews at the JWT's end. So the sign-in's refresh-token end is now
-read from the callback (`refreshExpireAt`) and from a renewal's answer
-(`RefreshExpireAt`), kept with the sign-in (`refreshExpiresAt`), and a
-request renews before it when it falls first, though the access token still
-has days left. The lead is a day (`REFRESH_LEAD_MS`), but never more than
-half the life the last renewal gave, so a refresh token that lives under a
-day renews at its halfway point rather than on every request. That lead is
-kept with the sign-in (`refreshLead`) too, so a second magpie process, or a
-restart, renews at the same point instead of once more on its first request.
-A renewal gives a fresh pair, so its end moves ahead and nothing renews
-again at once. A device-bound renewal (Trae CN's own) keeps the refresh
-token, so its end can't move: once it was renewed for that end, the end
-isn't due again for that token (`refreshEndSettled`, kept with the sign-in
-like `refreshLead`), or every request would renew until it passed. A new
-token, or an end that moved later, clears it — including through magpie's
-own renewal, since `auth.refresh` always sends the flag. An answered end
-that isn't in the future is read as unknown (`0`), like a missing one, so a
-past end can't renew on every request. A renewal that was due only for the
-refresh token's end, refused while the JWT still has life, serves the
-request with that JWT and doesn't spend the refused token again: the
-sign-in prompt is left to the JWT's own end, as before. Once this ships, a
-reporter's stored `refreshExpiresAt` against the JWT's `exp` settles which
-of the two it was (plugins#2247).
+magpie 会在 JWT 结束前十分钟通过 `auth.refresh` 续期（`refreshLead`）。每个请求也会在结束前两分钟检查它（供 OpenCode）。
 
-The account is marked for a new sign-in in these cases:
+**refresh token 自己的结束（0.2.68）。** 恰好发生在 JWT 14 天末尾的一次失效，既可能符合更早结束的 refresh token，也同样可能符合被另一个客户端的续期结束了的 refresh token —— 这在 magpie 第一次在 JWT 结束时才续期时才会显现。所以登录的 refresh-token 结束时间现在从回调（`refreshExpireAt`）和续期回答（`RefreshExpireAt`）读取，与登录一起保存（`refreshExpiresAt`），当一个请求发现它比 access token 更早结束时，会提前在那之前续期，尽管 access token 还有几天。提前量是一天（`REFRESH_LEAD_MS`），但绝不超过上次续期给出的生命期的一半，所以生命期不到一天的 refresh token 会在其中点续期，而不是每次请求都续期。该提前量也与登录一起保存（`refreshLead`），这样第二个 magpie 进程或一次重启会在同一点续期，而不是第一次请求时再续一次。一次续期会给出新的一对，它的结束时间就往后移，于是不会有东西立刻再次续期。绑定设备的续期（Trae CN 自己的那种）保留 refresh token，所以它的结束时间不能移动：一旦为该结束续期过，对该 token 就不再视为到期（`refreshEndSettled`，像 `refreshLead` 一样与登录一起保存），否则每个请求都会续期直到它过去。新 token 或一个更晚结束时间的到来会清掉它 —— 包括通过 magpie 自己的续期，因为 `auth.refresh` 总是发送该标志。回答给出的结束时间不在未来时会被读作未知（`0`），与缺失时一样，这样过去的结束时间不会在每个请求上续期。只为 refresh token 结束时间到期、在 JWT 仍有生命时被拒的续期，会用该 JWT 服务请求，且不会再次消耗被拒的 token：重新登录的提示留给 JWT 自己的结束，和以前一样。此版本上线后，报告者保存的 `refreshExpiresAt` 对照 JWT 的 `exp` 就能确定是两者中的哪一个（plugins#2247）。
 
-- the refresh token is turned away;
-- a request is answered 401, or with a code that means the sign-in lapsed:
-  1001 for both realms, and 20101 for Trae Global. An enterprise seat of
-  Trae CN is not marked when its console still reads the seat's allowance
-  with the same token: Trae then refuses the chats, not the sign-in
-  (plugins#3086).
+账号会在这些情况下被标记为需要重新登录：
 
-Trae signs other clients out of an account when its token is renewed. The
-IDE may therefore ask you to sign in again after magpie renews.
+- refresh token 被拒绝；
+- 请求得到 401，或得到一个意味着登录失效的码：两个区服都是 1001，Trae Global 是 20101。
 
-## Errors
+Trae 在账号的 token 被续期时会把其他客户端登出。因此 magpie 续期之后，IDE 可能要求你重新登录。
 
-| Trae's answer | What the agent gets |
+## 错误
+
+| Trae 的回答 | Agent 得到什么 |
 | --- | --- |
-| 401 / code 1001 (both), 20101 (Global) | 401, and the account is marked for a new sign-in |
-| 401 / code 1001 from v5 for an enterprise seat of Trae CN (0.2.104, plugins#3086) | the same request asked once on the console's `llm_utils_chat`; when that answers, the seat's requests for that model go there first for an hour. When it is turned away too and the console still reads the seat's allowance, a 403 saying Trae refuses the account's chats and that signing in again doesn't help; the account is not marked |
-| code 4008 / 1005 / 4011 (quota, plan, rate limit; both) | 429 |
-| Trae CN's 4008 once the account's credits page, read the same Beijing day, has no pack with credits left (0.2.82, plugins#2765) | 429 with Trae's words, `(code 4008)` and `resets_at` in the error: the next 00:00 Beijing time, when the day's check-in can give credits again. magpie rests the account until then instead of asking it every 15 minutes, and asks it again sooner when a reading finds credits (a check-in, a pack bought) |
-| Trae CN's 4011 from `llm_utils_chat` while the agent task refused the same request with a code of its own (0.2.85) | the task's words and code, as a 502 or Trae's status, saying it was asked of the agent task and that `llm_utils_chat` answers the account 4011 |
-| Trae CN's 4011, on every request of an account for 30 minutes with nothing answered between, or on its first request after 30 minutes with none asked (0.2.72) | 429 saying how long, that it isn't a short rate limit, and what others found (the app works, a new sign-in doesn't help; plugins#2409), with `Retry-After: 1800`; before that, Trae's words and `(code 4011)` |
-| Trae CN's 4011 with the words `access_rejected` (0.2.97, #2998) | 429 at once saying Trae CN answers this to requests that don't come from its own app, that it isn't a rate limit, and that signing in again or another Trae CN account didn't help; `Retry-After` is 30 minutes, so a group moves on to its other providers |
-| code 1005 naming a plan (`extra` `{"plan":2}`), from any function | 403 "the model … is not available to this account's plan", naming the account's plan, the plans the model is on, up to six models the plan has, the code, the model and the functions tried; the model is left out of that account's list |
-| Anything else | Trae's message and code, as a 502 or Trae's own status. A chat's refusal with no message but an `extra` names the `extra` instead (its first 300 characters, 0.2.77, #2701): a code the plugin doesn't know (Trae CN enterprise's 4227) is an error, not a reason to move the seat onto the gateway |
+| 401 / code 1001（两个区服），20101（Global） | 401，账号被标记需要重新登录 |
+| code 4008 / 1005 / 4011（额度、套餐、限流；两个区服） | 429 |
+| Trae CN 的 4008，在账号的 credits 页（同一北京日读取）没有任何还有余额的包时（0.2.82，plugins#2765） | 带 Trae 原话的 429，错误里有 `(code 4008)` 和 `resets_at`：下一个北京 00:00，当天的签到可再给 credits。magpie 会让账号休息到那时，而不是每 15 分钟问一次；读到 credits 时会提前再问（一次签到、买了一个包） |
+| Trae CN 的 `llm_utils_chat` 4011，而 agent task 用自己码拒绝了同一个请求（0.2.85） | task 的原话和码，作为 502 或 Trae 的状态，说明是问了 agent task，且 `llm_utils_chat` 对账号回 4011 |
+| Trae CN 的 4011，在账号 30 分钟内每个请求都如此且中间没有回答，或 30 分钟后第一个请求且此前没问过（0.2.72） | 429 说明多久、这不是短暂限流，以及别人发现了什么（app 能用，重新登录没用；plugins#2409），带 `Retry-After: 1800`；在那之前是 Trae 原话和 `(code 4011)` |
+| 从任意 function 来的 code 1005 指名套餐（`extra` `{"plan":2}`） | 403 "the model … is not available to this account's plan"，点名账号套餐、模型所在套餐、最多六个该套餐拥有的模型、码、模型和试过的 function；模型从该账号列表里排除 |
+| 其他一切 | Trae 的消息和码，作为 502 或 Trae 自己的状态。没有消息但带 `extra` 的聊天拒绝会改为点名 `extra`（前 300 字符，0.2.77，#2701）：插件不认识的码（Trae CN 企业的 4227）是一个错误，不是把席位挪到网关的理由 |
 
-### Seeing what is sent
+### 查看发送了什么
 
-Start magpie with `MAGPIE_TRAE_DEBUG=1` in its environment and each chat
-request writes two or three lines to magpie's log (`app.log`, and the
-terminal or `docker logs` when magpie runs as `magpie serve`):
+在环境变量里带 `MAGPIE_TRAE_DEBUG=1` 启动 magpie，每个聊天请求会向 magpie 的日志（`app.log`，以及 magpie 以 `magpie serve` 运行时的终端或 `docker logs`）写两三行：
 
-- `trae debug: request <id> POST <url> <body>`: the body the plugin sends
-  Trae's `llm_utils_chat`, `max_tokens` and `enterprise_custom_hyper_params`
-  included. Each message is only its role and length, each tool only its
-  name; the headers, which carry the sign-in, are never written.
-- `trae debug: request <id> answered <status> <content-type>`.
-- `trae debug: reply <id> trae_finish=… usage=… calls=… finish_sent=…`: the
-  finish Trae gave (`""` is Trae's "stop" or none), its usage, the calls
-  Trae gave, `cut_calls=N` when N of them were cut and not sent, and the
-  finish the agent was sent.
+- `trae debug: request <id> POST <url> <body>`：插件发给 Trae 的 `llm_utils_chat` 的请求体，含 `max_tokens` 与 `enterprise_custom_hyper_params`。每条消息只写角色与长度，每个工具只写名字；带登录信息的头从不写出。
+- `trae debug: request <id> answered <status> <content-type>`。
+- `trae debug: reply <id> trae_finish=… usage=… calls=… finish_sent=…`：Trae 给的结束（`""` 是 Trae 的 "stop" 或没有）、它的用量、Trae 给的调用、N 个调用被截断未发时的 `cut_calls=N`，以及发给 agent 的结束。
 
-An enterprise model asked at its own endpoint (0.2.53) writes
-`trae debug: request <id> POST <base_url> direct ak_chars=<n> <body>`: the
-`ak`'s length only, never the `ak`. Any other request goes to Trae, whose
-cloud asks the enterprise model's gateway, so that body is not in magpie's
-log.
+在自己的端点询问的企业模型（0.2.53）会写 `trae debug: request <id> POST <base_url> direct ak_chars=<n> <body>`：只写 `ak` 的长度，从不写 `ak`。其他请求都发往 Trae，由它的云再问企业模型的网关，所以那个请求体不在 magpie 的日志里。
 
-## Usage
+## 用量
 
-magpie's usage card shows the account's plan and allowance, from whichever
-page the realm bills on:
+magpie 的用量卡显示账号的套餐与额度，来自该区服计费的那个页面：
 
-**Trae CN** — the credits page:
+**Trae CN** —— credits 页面：
 
-- **Source:** `api.trae.cn/trae/api/v2/pay/ide_user_ent_usage`.
-- **What it adds up:** each entitlement pack's `credits_limit` (-1 means
-  unlimited) and what the pack has used.
-- **What it shows:** one Credits window: the credits used of the packs'
-  total, with the share, which magpie shows as used or left like
-  WorkBuddy's.
-- **Packs that end later (since 0.2.91):** the window's reset is the
-  soonest end of a pack with credits left, and it says how many credits are
-  in packs that end after it (`outlasts`). magpie's Use before expiry then
-  hurries only the credits that end first; it took all of them as lost at
-  that end before (plugins#2910). A pack that names no end isn't counted.
-- **Free credits (since 0.2.70):** the window says `free` while a live pack
-  with credits left was given for nothing: Trae charged nothing for it
-  (`charge_amount` 0, as the monthly 每月登录赠送 pack and each 签到奖励
-  reward are) and it is no paid plan's own pack. A magpie group spending
-  free quota first then spends the account first, whatever its plan.
-- **No credits left (since 0.2.82):** with packs listed but none holding
-  credits that hasn't ended, the window's reset is the next 00:00 Beijing
-  time, when the day's check-in can give credits again (plugins#2765). A
-  reading after a check-in or a pack bought names a later reset, so magpie
-  reads the window started again.
+- **来源：** `api.trae.cn/trae/api/v2/pay/ide_user_ent_usage`。
+- **加总什么：** 每个权益包的 `credits_limit`（-1 表示无限）以及该包已用多少。
+- **显示什么：** 一个 Credits 窗口：各包总量中已用的 credits 及其占比，magpie 像 WorkBuddy 那样显示为已用或剩余。
+- **更晚结束的包（自 0.2.91）：** 窗口的重置时间是最早一个仍有余额的包的结束时间，并说明结束得更晚的包里有多少 credits（`outlasts`）。magpie 的「到期前使用」于是只催促最早到期的 credits；在此之前它会把全部 credits 都当作在那个结束时丢失（plugins#2910）。没有指明结束时间的包不计入。
+- **免费 credits（自 0.2.70）：** 只要有一个仍有余额的包是白送的，窗口就标 `free`：Trae 没收它的钱（`charge_amount` 为 0，每月的每月登录赠送包和每次签到奖励都是这样），它也不是任何付费套餐自己的包。一个先花免费额度的 magpie 路由组于是先花这个账号，不管它是什么套餐。
+- **没有 credits 了（自 0.2.82）：** 列出了包但没有一个还持有未结束的 credits 时，窗口的重置时间是下一个北京 00:00，当天的签到可再给 credits（plugins#2765）。在签到或买了一个包之后的读取会指明更晚的重置时间，于是 magpie 认为窗口重新开始。
 
-**Trae CN, an enterprise (SaaS) account** — Trae's enterprise console, which
-bills in yuan rather than in the credits the consumer page counts. The
-console's callback names its host bare (`console.enterprise.trae.cn`);
-since 0.2.54 that is read as https, and an enterprise sign-in that names no
-usable host keeps its console. A seat kept with no host before then (its
-token's scope is `saas`, at its top or, since 0.2.55, under `data`) is read
-as its console's with no new sign-in (plugins#1516):
+**Trae CN 的企业（SaaS）账号** —— Trae 的企业控制台，用人民币计费，而不是消费者页面计数的 credits。控制台的回调把它的 host 写成裸的（`console.enterprise.trae.cn`）；自 0.2.54 起按 https 读取，没有指明可用 host 的企业登录保留它的控制台。在此之前没有 host 的席位（其 token 的 scope 为 `saas`，在顶层，或自 0.2.55 起在 `data` 下）不需重新登录就按其控制台读取（plugins#1516）：
 
-- **Source:** `console.enterprise.trae.cn/trae/gtm/tob/api/v1/config/get_personal_quota`
-  for the allowance and `…/get_user_model_usage` for the spend, both POST
-  with an empty body; `…/get_personal_core_data` for the period's
-  `ResetTime` and, when the pay-as-you-go quota is a real one,
-  `PayAsYouGoUsed`; and the consumer credits page above for the credits row.
-- **What it adds up:** the seat pool in yuan (`seat_pool_currency_quota`;
-  the console's pay-as-you-go sentinel is no limit), and the models' own
-  `total_cost_currency` summed — the console gives no total of its own. A
-  `paygo_currency_quota` below that sentinel is a second allowance (the
-  core page's `PayAsYouGoTotal` stays 0 and is not the limit); what was
-  spent of it is `PayAsYouGoUsed`. The console answers an empty body with
-  the current period's spend, which is what the pool resets on; a real
-  account's sum matches its usage page. Only the account's own seat is
-  counted: an administrator's answer carries every seat in the tenant.
-- **What it shows:** a Seat Usage window, `¥used / ¥total` and the share,
-  resetting when the console says the period does, then a Pay-as-you-go
-  window when that quota is a real one, then a Credits window of the
-  consumer page's allowance, marked `aside`. A spend page that fails
-  leaves the seat row saying `? / ¥total` rather than reading as nothing
-  spent; a pay-as-you-go figure the core page does not give says
-  `? / ¥total` the same way.
-- **Which accounts:** the sign-in named `console.enterprise.trae.cn` as the
-  account's host. A personal account, and any account whose usage pages
-  answer nothing, is read as before.
-- **Why both:** the consumer page answers an enterprise account too, with a
-  credits allowance that real calls have been measured not to touch — two
-  calls through magpie moved the console's spend by ￥0.0002 each and left
-  the credits at 4.4 of 4700. The seat pool is what a request spends, so
-  the credits row is `aside`: magpie shows it without routing on it. Whether
-  the credits are a fallback the seat pool exhausts first is not known — no
-  account has spent its pool to find out. A failure on the credits page or
-  on the period leaves the seat pool standing.
+- **来源：** `console.enterprise.trae.cn/trae/gtm/tob/api/v1/config/get_personal_quota` 取额度，`…/get_user_model_usage` 取花费，两者都是空 body 的 POST；`…/get_personal_core_data` 取该周期的 `ResetTime`，以及按量付费额度是真实额度时的 `PayAsYouGoUsed`；credits 行则用上面的消费者 credits 页面。
+- **加总什么：** 席位池（`seat_pool_currency_quota`，人民币；控制台的按量付费哨兵值表示无上限），加上各模型自己的 `total_cost_currency` 之和 —— 控制台不给自己算总数。低于该哨兵值的 `paygo_currency_quota` 是第二个额度（core 页面的 `PayAsYouGoTotal` 保持 0，不是上限）；它已花掉的是 `PayAsYouGoUsed`。控制台对空 body 的回答是当前周期的花费，也就是席位池重置所依据的；真实账号的和与它的用量页一致。只计账号自己的席位：管理员的回答带着租户里的每个席位。
+- **显示什么：** 一个 Seat Usage 窗口，`¥已用 / ¥总量` 及占比，按控制台说的周期重置；当按量付费额度是真实额度时，再给一个 Pay-as-you-go 窗口；然后是被标为 `aside` 的消费者页面额度的 Credits 窗口。花费页面失败时 seat 行显示 `? / ¥总量`，而不是读起来像什么都没花；core 页面没给出的按量付费数字同样显示 `? / ¥总量`。
+- **哪些账号：** 登录把 `console.enterprise.trae.cn` 指明为账号 host 的。个人账号，以及用量页面什么都答不出的账号，按以前读取。
+- **为什么两个都读：** 消费者页面也对一个企业账号作答，给出一个经实测真实调用不碰的 credits 额度 —— 经 magpie 的两次调用让控制台花费各移动了 ￥0.0002，而 credits 停在 4700 中的 4.4。席位池才是一个请求实际花的，所以 credits 行是 `aside`：magpie 显示它但不据它路由。credits 是否是席位池耗尽后的后备，尚不清楚 —— 没有账号花完过自己的池子。credits 页面或周期页失败时，席位池仍然保留。
+- **积分优先（Trae CN provider 上的一个选项）：** 打开后，标准的企业控制台席位把模型请求发往消费者网关（`trae-api-cn.mchost.guru`）—— 与拒绝聊天（4245）的控制台已回落到的同一个 host —— 它花登录自身的 Credits。用量仍读取控制台的 Seat Usage 作展示，但标记为 `aside`，Credits 窗口变成 magpie 据以路由的那个。若 credits 页面没有指明额度，该账号是一个错误，而不是回落到席位池。企业自定义模型 host 不受影响，企业专属模型可能不会在消费者网关上列出。消费者网关回答 4011 时，先问 agent task（与个人账号一样）；若 task 也以 4011 结束，则轮换会话并再问 task 一次，之后席位才在这一轮回落到控制台席位池。在该回落中发送控制台的模型拼写：控制台用另一种大小写列出同一个 config_name（`deepseek-v4.1-flash-1214` → `DeepSeek-V4.1-Flash-1214`，`Doubao-Seed-2.1-Pro` → `Doubao-Seed-2.1-pro`），对消费者网关的拼写回 4001 param invalid，magpie 把它显示为 502。控制台根本不列的消费者模型没有后备。默认关闭：席位继续使用控制台和席位池。
 
-**Trae Global** — the dollar billing's entitlements:
+**Trae Global** —— 美元计费的权益：
 
-- **Source:** `POST api-sg-central.trae.ai/trae/api/v1/pay/user_current_entitlement_list`
-  (a US account asks `api-us-east.trae.ai`).
-- **What it adds up:** the pack's allowance in dollars
-  (`basic_usage_limit` plus `bonus_usage_limit`) and what was used of each
-  (`basic_usage_amount`, `bonus_usage_amount`).
-- **What it shows:** one Dollar Usage window, the dollars used of the
-  allowance, resetting when the pack ends.
+- **来源：** `POST api-sg-central.trae.ai/trae/api/v1/pay/user_current_entitlement_list`（US 账号问 `api-us-east.trae.ai`）。
+- **加总什么：** 包的美元额度（`basic_usage_limit` 加 `bonus_usage_limit`）以及各自用了多少（`basic_usage_amount`、`bonus_usage_amount`）。
+- **显示什么：** 一个 Dollar Usage 窗口，额度里已用的美元，按包结束时重置。
 
-**Trae Global, an enterprise (SaaS) account** — the international
-deployment's own enterprise console, which bills in dollars:
+**Trae Global 的企业（SaaS）账号** —— 国际部署自己的企业控制台，用美元计费：
 
-- **Source:** `console.enterprise.trae.ai/trae/gtm/tob/api/v1/config/get_personal_quota`
-  for the allowance, `…/get_user_model_usage` for the spend and
-  `…/get_personal_core_data` for the period, all POST with an empty body —
-  the three pages Trae CN's console has.
-- **What it adds up:** the seat pool (`seat_pool_currency_quota`; the
-  console's pay-as-you-go sentinel is no limit) and the models' own
-  `total_cost_currency` summed.
-- **What it shows:** one Seat Usage window, `$used / $total` and the share,
-  resetting when the console says the period does, and a Pay-as-you-go
-  window when that quota is a real one, as on Trae CN. The international
-  realm has no consumer credits page, so there is no credits row.
-- **Which accounts:** the sign-in named `console.enterprise.trae.ai` as the
-  account's host. Any other account is read as before.
+- **来源：** `console.enterprise.trae.ai/trae/gtm/tob/api/v1/config/get_personal_quota` 取额度，`…/get_user_model_usage` 取花费，`…/get_personal_core_data` 取周期 —— 都是空 body 的 POST，与 Trae CN 控制台的三个页面相同。
+- **加总什么：** 席位池（`seat_pool_currency_quota`；控制台的按量付费哨兵值表示无上限）加各模型自己的 `total_cost_currency` 之和。
+- **显示什么：** 一个 Seat Usage 窗口，`$已用 / $总量` 及占比，按控制台说的周期重置；当按量付费额度是真实额度时再给一个 Pay-as-you-go 窗口，与 Trae CN 一样。国际区服没有消费者 credits 页面，所以没有 credits 行。
+- **哪些账号：** 登录把 `console.enterprise.trae.ai` 指明为账号 host 的。其他账号按以前读取。
 
-**Not verified.** No international enterprise account was available to try
-this against, and `console.enterprise.trae.ai` answers another realm's token
-with 请先登录 — exactly as it answers no token at all, so whether it refuses
-the token or wants a console session of its own is not known either. What
-the paths and fields are was read off the international console's own build,
-which names `seat_pool_currency_quota`, the models' `total_cost_currency`
-and `ResetTime` as Trae CN's console does; whether such an account's console
-answers at all is not known. The Trae CN path above is the one that has been
-run against a real account.
+**未验证。** 没有国际企业账号可用来实测，且 `console.enterprise.trae.ai` 对另一个区服的 token 回「请先登录」—— 与它对完全没有 token 的回答一模一样，所以无法知道它是拒绝了 token 还是想要一个自己的控制台会话。路径与字段是照着国际控制台自己的构建读出来的，它像 Trae CN 的控制台一样命名了 `seat_pool_currency_quota`、各模型的 `total_cost_currency` 和 `ResetTime`；这样的账号的控制台到底会不会作答仍不清楚。上面 Trae CN 的路径才是对真实账号跑过的那个。
 
-Because that is not known, this console is not allowed to mark the sign-in:
-its 401 is reported as the read's error and the account stays signed in,
-where Trae CN's console — measured to take the IDE's own token — does mark
-it. A console that wants a session of its own would otherwise mark every
-international enterprise account expired, and signing in again would not
-clear it.
+正因为不清楚，这个控制台不允许标记登录：它的 401 作为读取的错误报告，账号保持登录，而 Trae CN 的控制台（实测接受 IDE 自己的 token）会标记它。否则，一个想要自己会话的控制台会把每个国际企业账号都标记为过期，而重新登录也清不掉。
 
-A 200 carrying an error code is shown as Trae's own message rather than as
-an empty answer.
+带错误码的 200 会显示为 Trae 自己的消息，而不是空回答。
 
-A read with no error was made with the token requests send, so it says the
-sign-in works (`signIn: "renewed"`): a "sign in again" mark magpie set
-before, from a request's 401, goes (0.2.79; before, the account stayed
-signed out in magpie while its usage read fine). A working chat reply on
-Trae's own endpoint says `X-Magpie-Sign-In: renewed` as well (0.2.80,
-plugins#2749); a failed reply, or a direct enterprise-model endpoint using
-its own key, leaves the mark as it is. A failed read leaves the mark as it
-is, and so does an enterprise read where one of the console's other pages,
-or the credits page, turned the token away.
+没有错误的读取是用请求发送的 token 进行的，所以它说明登录有效（`signIn: "renewed"`）：magpie 之前从请求的 401 设下的「重新登录」标记会被清掉（0.2.79；在此之前，账号在 magpie 里保持登出状态，而它的用量读取正常）。在 Trae 自己的端点上一个能用的聊天回复也会说 `X-Magpie-Sign-In: renewed`（0.2.80，plugins#2749）；失败的回复，或使用自己 key 的企业模型直连端点，保持该标记不变。失败的读取保持标记不变，企业读取中控制台的其他页面或 credits 页面拒绝了 token 时也一样。
 
-## Daily check-in
+## 每日签到
 
-Trae CN gives credits for a daily check-in (每日签到); Trae Global has no
-such page, so this is CN only. magpie can press it
-once a day for each account (Settings, or the switch on the usage card),
-through `auth.checkin`: `claimed` when the status says today's is in after
-the claim, `done` when it said so before it, `inactive` when the page is
-disabled, `ineligible` when the claim answers 9095 (this device has
-checked in today) or 9074 (Trae did not take it for this account's
-device) or answers code 0 while the read-back still says the day is out,
-and `failed` for a turned-away sign-in or any answer that got nowhere,
-which is tried again later that day. An `ineligible` is the day's answer:
-magpie asks that account no more until tomorrow, and only reads its
-status.
-It asks Trae CN's own pages through
-this plugin's fetch, which sends them as the account, as Trae CN's IDE
-(3.3.104) sends them: its Cloud-IDE-JWT (renewed first when near its
-end), its device (`x-device-id`, `x-device-brand`, `x-device-type`,
-`x-os-version`, `x-app-version`) and a client's User-Agent (TRAE SOLO
-CN's Electron shell). Since 0.2.1: Bun's own User-Agent and the chat's
-headers got 9074 「当前参与用户太多，请稍后再试」 every time
-(yetone/magpie#808). Since 0.2.3 the JWT is also bound to the device (see
-Renewal): a JWT renewed at `/cloudide/…` carries no device, and the claim
-answered it 9074 even with the client's headers.
+Trae CN 为每日签到（每日签到）给 credits；Trae Global 没有这样的页面，所以仅限 CN。magpie 可以每天为每个账号按一次（设置里，或用量卡上的开关），通过 `auth.checkin`：声明后状态说今天已签就是 `claimed`，之前就说已签是 `done`，页面被禁用是 `inactive`，声明回答 9095（此设备今天已签到）或 9074（Trae 没有为这个账号的设备接受它），或回答 code 0 而回读仍说今天没签，是 `ineligible`；登录被拒或任何没成功的回答是 `failed`，当天稍后会再试。`ineligible` 是当天的答案：magpie 到明天为止不再问那个账号，只读它的状态。
 
-- **Status:** `POST api.trae.cn/trae/api/v2/ug/checkin_credits/status`,
-  body `{"req_source":1}` (magpie's `{}` is sent as that): `enable`,
-  `checked_in`, `credits`.
-- **Claim:** `POST api.trae.cn/trae/api/v2/ug/checkin_credits/claim`,
-  the same, only while it is on and today's isn't in.
-- **The device, when Trae CN's own client is here (0.2.14):** the
-  account this machine's Trae CN desktop client is signed in as checks in
-  on the client's own device, the one Trae's device service registered:
-  `x-device-id` is the id in the client's
-  `globalStorage/storage.json` key `iCubeAuthInfo://icube-dc:<id>`,
-  `x-device-type` and `x-os-version` are this machine's, and no
-  `x-device-brand` is sent. The account is matched by the `userId` in the
-  client's sign-in (`iCubeAuthInfo://icube.cloudide`, plain JSON or the
-  client's fixed codec, as dingminhua/dsh-connect-trae reads it). The file
-  is only read: nothing in it is written, and the client's token is never
-  used. On one account the client's claim went through while the
-  plugin's, on its own device, got 9074 (yetone/magpie#808, #1920); that
-  this header is what changes it hasn't been tried on a real account
-  yet. Every other account keeps its own device, and a file that can't be
-  read or made out, or holds no single device, changes nothing.
-- **Every profile is read (0.2.21):** a machine can hold more than one
-  Trae CN client profile — the IDE's and TRAE SOLO CN's each write their
-  own `storage.json`, and each names the account that profile is signed in
-  as, with that account's device. So every profile is read and the one
-  signed in as the account answers with its device, which is how two
-  accounts can each check in on a real client's device. Before, only the
-  first profile was read and it decided for all of them: a second
-  account's own profile was never seen, and one profile signed in as
-  someone else (or one file that didn't parse) hid every profile after it.
-  A profile that isn't signed in as the account, or that names no single
-  device, is passed over rather than ending the search. Files: macOS
-  `~/Library/Application Support/Trae CN/…` and `…/TRAE SOLO CN/…`, Windows
-  `%APPDATA%\Trae CN\…`, `…\TRAE SOLO CN\…` (or `trae-cn`), Linux
-  `~/.config/trae-cn/…`, `…/Trae CN/…`, `…/TRAE SOLO CN/…`. The IDE's
-  folder has been seen in a real install (macOS and Windows); TRAE SOLO
-  CN's name and its `iCubeAuthInfo://` keys are read as the same client
-  of the same realm writes them, which hasn't been checked against real
-  files — harmless if they differ, since a folder that isn't there, or a
-  key that isn't named, is simply not read. A client started with its own
-  `--user-data-dir` is not found: there is no list of those to read.
-- **Every other account's device (0.2.16, 15 digits since 0.2.30):** its
-  own device id, in the shape Trae CN takes. Trae CN answered a claim on the
-  plugin's 19-digit id 9074, while the same account and token on a
-  16-digit id were taken (magpie-community/plugins#194). On 2026-11-05 it
-  answered 16 digits 9074 too (plugins#709): with the plugin's own
-  headers and body, the same token and account, seconds apart, the
-  account's own 16-digit id got 9074 and a 15-digit one, even a random
-  one nothing had registered, was taken — on three accounts, from two
-  machines on two ISPs, and with wild-work's headers alike. So since
-  0.2.30 every account checks in on a 15-digit id made from its own device
-  id and uid (one already 15 digits goes as it is): the same id every day,
-  never rotated, never starting with 0, and no other account's. Its chat
-  requests and renewals keep the device it signed in with (15 digits and
-  64 hex since 0.2.71; 16/32 since 0.2.16; 19/32 before): nothing measured
-  asks for another there, and the device is bound into the renewed sign-in.
-- **What comes back:** Trae's answer as it is. A 401 or code 1001 marks
-  the account for a new sign-in. Code 9095 means this device has checked
-  in today, and that holds for the day. Code 9074 means Trae did not take
-  the claim for this account's device: its own words say the pool is busy,
-  which two measurements do not bear out — the same account, token and
-  headers were taken on a 16-digit id where a 19-digit one got 9074
-  (plugins#194), and on 2026-10-23 the same account and headers were taken
-  on a device id Trae had never seen while this account's own id answered
-  9074. The message says so, and does not send people to Trae CN's app,
-  which is not where the problem is. Signing the account in to a Trae CN
-  client on this machine is the one thing seen to change a 9074, but it
-  hasn't been tried on a real account, so it isn't named in the message;
-  nor is it named when the claim already rode a client's device, where it
-  would only tell the user to do what they did. The account's own device
-  is never rotated: a 9095 is the day's answer, and a 9074 gets the one
-  claim more below, on the one id made from the uid, and nothing after
-  it. No account is given another account's device or its own client's
-  device unless a client is signed in as that account.
-- **A 9074 with no client here is claimed once more (0.2.29):** an
-  account no Trae CN client on this machine is signed in as gets one more
-  claim, at once, after a 9074, in the request that tools checking Trae
-  CN accounts in with no client send: luckymiaow/trae-mate's (MIT), as
-  iJetLi/dsh-providers-hub sends it too. Body `{}`, `x-user-region: CN`,
-  User-Agent `VSCode 1.107.1 (TRAE SOLO CN)`, its market, LSCBD and
-  session headers, and a 15-digit device id made from the uid alone
-  (trae-mate's `device_map.rs`), with none of the IDE's device headers.
-  On plugins#722 the account this plugin's claim got 9074 on checks in
-  daily through providers-hub, and on plugins#709 wild-work, which also
-  sends body `{}`, `x-user-region: CN` and a 15-digit id, had every claim
-  taken first time, so its 8-second retry never ran: waiting is not what
-  changes a 9074. plugins#709's bisect then found the id's length to be
-  what decides (16 refused, 15 taken, headers and body changing nothing),
-  and since 0.2.30 the first claim goes on 15 digits (above). This request
-  is kept as the fallback, since it wasn't measured with a 16-digit id, and
-  goes only once: a second 9074 is the day's answer,
-  no other code is claimed again, and an account whose own client's
-  device the claim rode is not. Not yet tried on a real Trae CN account.
-- **Which device, said (0.2.25):** a 9074 or 9095 message ends with
-  the device the claim went on: this machine's Trae CN client's, signed in
-  as the account, or magpie's own for it, with how many client profiles
-  were found and that none is signed in as the account. A client device
-  that another profile, signed in as another account, also has is said
-  too: both accounts check in on one device, which Trae takes once a day.
-  No uid or device id is named. On plugins#436 two accounts shared one
-  machine whose two profiles (`Trae CN`, `TRAE SOLO CN`) were both the
-  first account's; it checked in and the second got 9074, which took
-  running `clientDevice` by hand to explain. A profile started with its
-  own `--user-data-dir` is not read, and there is no reason to: on
-  2026-10-29 TRAE CN 3.4.4 (Windows 11) kept a second account's sign-in
-  apart in such a folder but gave it the same device id as the default
-  folder, and the client itself said 「本设备今日已签到」 for that
-  account. The check-in is counted per device, so on one machine only the
-  first account to check in gets the day's credits; the others' usage,
-  models and requests are unaffected (plugins#436, closed as not
-  planned).
-- **A claim's code 0 is not the answer (0.2.22):** Trae answers a
-  claim code 0 for one that registered nothing, so the status is read back
-  after every claim and only a day that is in is reported as `claimed`.
-  Since 0.2.22 one that isn't is an `ineligible` — the day's answer, not a
-  `failed` to be tried again: a `failed` is retried with backoff for the
-  rest of the day and each retry is another claim, which for an account
-  Trae keeps answering code 0 would turn one claim a day into many, and a
-  status that lags a claim that did land would read as not in once and
-  claim again. Nothing is claimed again that day; the status alone is
-  read, so a lag that catches up is still reported as `done`. The credit a
-  claim granted is its `credits`, or its `extra_credits` when it names
-  only that; Trae CN's claim usually names neither
-  (`{"code":0,"message":"success"}`), and then the read-back's `credits`
-  is the credit. The two are never added: the status carries
-  `extra_credits` beside `credits` (100 and 100 on a real account) while
-  the day gives 100.
+它通过本插件的 fetch 问 Trae CN 自己的页面，以该账号的身份、按 Trae CN IDE（3.3.104）发送它们的方式发送：它的 Cloud-IDE-JWT（临近结束时先续期）、它的设备（`x-device-id`、`x-device-brand`、`x-device-type`、`x-os-version`、`x-app-version`）以及一个客户端的 User-Agent（TRAE SOLO CN 的 Electron shell）。自 0.2.1 起：Bun 自己的 User-Agent 和聊天的头每次都得到 9074「当前参与用户太多，请稍后再试」（yetone/magpie#808）。自 0.2.3 起 JWT 也绑定到设备（见续期）：在 `/cloudide/…` 续期的 JWT 不带设备，即使带上客户端的头，声明也会被回答 9074。
 
-Only `api.trae.cn`'s `/trae/api/` pages are sent this way; any other URL
-that isn't a chat request is still refused (400). Needs 0.1.4 or later.
+- **状态：** `POST api.trae.cn/trae/api/v2/ug/checkin_credits/status`，body `{"req_source":1}`（magpie 的 `{}` 会作为它发送）：`enable`、`checked_in`、`credits`。
+- **声明：** `POST api.trae.cn/trae/api/v2/ug/checkin_credits/claim`，同上，只在它开着且今天没签时。
+- **设备，当这台机器上有 Trae CN 自己的客户端时（0.2.14）：** 这台机器的 Trae CN 桌面客户端登录的账号就在客户端自己的设备上签到，即 Trae 的设备服务注册的那个：`x-device-id` 是客户端 `globalStorage/storage.json` 里键 `iCubeAuthInfo://icube-dc:<id>` 里的 id，`x-device-type` 与 `x-os-version` 是本机的，不发 `x-device-brand`。账号按客户端登录（`iCubeAuthInfo://icube.cloudide`，明文 JSON 或客户端固定编解码，正如 dingminhua/dsh-connect-trae 读的那样）里的 `userId` 匹配。该文件只读：不写入任何东西，也从不使用客户端的 token。在一个账号上客户端的声明通过了，而插件在自己设备上的得到 9074（yetone/magpie#808、#1920）；是否就是这个头改变了它，还没在真实账号上试过。其他每个账号保持自己的设备，无法读取或辨认、或不持有单一设备的文件不改变任何东西。
+- **每个 profile 都会被读（0.2.21）：** 一台机器可以有多个 Trae CN 客户端 profile —— IDE 和 TRAE SOLO CN 各写自己的 `storage.json`，各指明该 profile 登录的账号及该账号的设备。所以每个 profile 都会被读，登录为该账号的那个用它的设备作答，这就是两个账号如何各在真实客户端设备上签到的。以前只读第一个 profile 且由它决定所有账号：第二个账号自己的 profile 从未被看到，一个登录为别人的 profile（或一个解析不了的文件）会挡住它之后的每个 profile。没有登录为该账号、或没有指明单一设备的 profile 会被跳过，而不是终止搜索。文件：macOS `~/Library/Application Support/Trae CN/…` 和 `…/TRAE SOLO CN/…`，Windows `%APPDATA%\Trae CN\…`、`…\TRAE SOLO CN\…`（或 `trae-cn`），Linux `~/.config/trae-cn/…`、`…/Trae CN/…`、`…/TRAE SOLO CN/…`。IDE 的文件夹在真实安装里见过（macOS 和 Windows）；TRAE SOLO CN 的名字和它的 `iCubeAuthInfo://` 键按同一区服同一客户端写的方式读取，还没有对着真实文件核对过 —— 如果不同也无害，因为不存在的文件夹、或没被命名的键，根本不会被读取。以自己 `--user-data-dir` 启动的客户端找不到：没有这些目录的列表可读。
+- **其他每个账号的设备（0.2.16，自 0.2.30 起 15 位）：** 它自己的设备 id，采用 Trae CN 接受的形态。Trae CN 对插件 19 位 id 上的声明回答 9074，而同一账号和 token 在 16 位 id 上被接受（magpie-community/plugins#194）。2026-11-05 它对 16 位也回答 9074（plugins#709）：同样的 token 和账号、同样的插件头和 body，相隔几秒，账号自己的 16 位 id 得到 9074，而 15 位 id —— 甚至一个什么都没注册过的随机 id —— 被接受：在三个账号上、来自两台机器的两个 ISP，以及用 wild-work 的头也一样。所以自 0.2.30 起每个账号都用由其自己设备 id 和 uid 生成的 15 位 id 签到（已经是 15 位的照用）：每天同一个 id，从不轮换，从不以 0 开头，也不是别的账号的。它的聊天请求与续期保留登录时的设备（自 0.2.71 起 15 位和 64 位十六进制；自 0.2.16 起 16/32；之前 19/32）：没有测量表明那里需要另一个，且设备被绑定进续期的登录。
+- **返回什么：** Trae 的回答原样。401 或 code 1001 标记账号需要重新登录。code 9095 表示此设备今天已签到，当天有效。code 9074 表示 Trae 没有为该账号的设备接受声明：它自己的话说是池子忙，但两次测量并不支持 —— 同一账号、token 和头在 16 位 id 上被接受，而 19 位得到 9074（plugins#194）；2026-10-23 同一账号和头在 Trae 从未见过的设备 id 上被接受，而该账号自己的 id 回答 9074。消息会这么说，并且不会把人赶到 Trae CN 的 app，因为问题不在那里。把这台机器上的账号登录到 Trae CN 客户端是唯一见过能改变 9074 的事，但还没在真实账号上试过，所以不在消息里点名；当声明已经搭了客户端的设备时也不点名，因为那只会告诉用户去做他们已经做过的事。账号自己的设备从不轮换：9095 是当天的答案，9074 会在由 uid 生成的唯一那个 id 上再得到下面那一次声明，之后就没有了。除非客户端登录为该账号，否则不会给任何账号别的账号的设备或它自己的客户端设备。
+- **没有客户端时的一次 9074 会再声明一次（0.2.29）：** 这台机器上没有 Trae CN 客户端登录为它的账号，在 9074 之后立刻再得到一次声明，用的是检查 Trae CN 账号而无客户端的工具所发的请求：luckymiaow/trae-mate 的（MIT），iJetLi/dsh-providers-hub 也是这样发的。Body `{}`，`x-user-region: CN`，User-Agent `VSCode 1.107.1 (TRAE SOLO CN)`，它的 market、LSCBD 和 session 头，以及仅由 uid 生成的 15 位设备 id（trae-mate 的 `device_map.rs`），不带任何 IDE 的设备头。在 plugins#722 上，本插件声明得到 9074 的那个账号每天通过 providers-hub 签到；在 plugins#709 上，也发 body `{}`、`x-user-region: CN` 和 15 位 id 的 wild-work 每次声明第一次就被接受，所以它 8 秒的重试从未跑过：等待不是改变 9074 的东西。plugins#709 的二分随后发现 id 的长度才是决定性的（16 被拒、15 被接受，头和 body 都不改变什么），自 0.2.30 起第一次声明就走 15 位（上文）。这个请求保留作后备，因为它没有用 16 位 id 测过，且只走一次：第二个 9074 是当天的答案，没有其他码会再声明，搭了该账号自己客户端设备的声明也不会。尚未在真实 Trae CN 账号上试过。
+- **用了哪个设备，会说出来（0.2.25）：** 9074 或 9095 的消息末尾会写声明所用的设备：这台机器的 Trae CN 客户端的（登录为该账号的），或 magpie 自己的，以及找到了几个客户端 profile、没有一个登录为该账号。另一个 profile（登录为另一个账号）也持有的客户端设备也会说出来：两个账号在一个设备上签到，而 Trae 每天只接受一次。不点名任何 uid 或设备 id。在 plugins#436 上两个账号共用一台机器，它的两个 profile（`Trae CN`、`TRAE SOLO CN`）都是第一个账号的；它签到了，第二个得到 9074，这要手动跑 `clientDevice` 才解释得清。以自己 `--user-data-dir` 启动的 profile 不会被读，也没理由去读：2026-10-29 TRAE CN 3.4.4（Windows 11）在这样的文件夹里把第二个账号的登录分开保存，却给了它和默认文件夹相同的设备 id，客户端自己也对那个账号说「本设备今日已签到」。签到按设备计数，所以一台机器上只有第一个签到的账号拿到当天的 credits；其他账号的用量、模型和请求不受影响（plugins#436，以不计划关闭）。
+- **声明的 code 0 不是答案（0.2.22）：** Trae 对一个什么都没登记上的声明回答 code 0，所以每次声明后都会回读状态，只有今天已签才报告为 `claimed`。自 0.2.22 起没签上的是 `ineligible` —— 当天的答案，而不是当天稍后再试的 `failed`：`failed` 会带着退避在当天剩余时间重试，每次重试都是又一次声明，对 Trae 一直回答 code 0 的账号，这会把一天一次声明变成很多次，而一个滞后于已落地声明的状态会被读成没签一次并再声明一次。当天不会再声明；只读状态，所以赶上来的滞后仍报告为 `done`。声明授予的 credit 是它的 `credits`，或只命名了 `extra_credits` 时的那个；Trae CN 的声明通常两个都不命名（`{"code":0,"message":"success"}`），这时回读的 `credits` 就是那个 credit。两者从不相加：状态在 `credits` 旁边带 `extra_credits`（真实账号上是 100 和 100），而当天给的是 100。
+
+只有 `api.trae.cn` 的 `/trae/api/` 页面会这样发送；任何其他不是聊天请求的 URL 仍被拒绝（400）。需要 0.1.4 或更新版本。

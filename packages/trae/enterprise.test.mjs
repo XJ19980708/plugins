@@ -5,8 +5,10 @@
 // Not tried with a real enterprise account: the hosts below are made up.
 import "./nonet.mjs"
 import { afterEach, expect, test } from "bun:test"
+import { createDecipheriv } from "node:crypto"
 import { TraeCNAuthPlugin, TraeGlobalAuthPlugin, _internal } from "./index.mjs"
 import { fakeTrae, json, jwtOf, signedIn, sse } from "./fake.mjs"
+import { unseal } from "./agentv3.mjs"
 
 // the console's own answer, as a real enterprise account's is: the seat
 // pool in yuan, and each model's cost
@@ -26,15 +28,18 @@ const RESET = 1796054400000
 const core = (over = {}) => json({ code: 0, message: "", Data: { ChatUsed: 0, ChatTotal: 500, PayAsYouGoUsed: 0, PayAsYouGoTotal: 0, ResetTime: RESET, ChatStartTime: 1793462399000, ChatEndTime: 1796054399000, PayAsYouGoStartTime: 1793462399000, PayAsYouGoEndTime: 1796054399000, TotalSeats: 163, ...over }, count: 0 })
 const seatWindow = (over = {}) => ({ name: "Seat Usage", used: 47.72, display: "¥381.73 / ¥800.00", amount: 381.73, limit: 800, unit: "CNY", resetsAt: new Date(RESET).toISOString(), ...over })
 
-async function enterpriseHooks(extra = {}) {
+async function enterpriseHooks(extra = {}, magpie = null) {
   f = fakeTrae()
   f.route("POST /trae/gtm/tob/api/v1/config/get_personal_quota", () => quota())
   f.route("POST /trae/gtm/tob/api/v1/config/get_user_model_usage", () => spent([215.78511296, 112.20407728, 53.74288652]))
   f.route("POST /trae/gtm/tob/api/v1/config/get_personal_core_data", () => core())
   f.route("POST /trae/api/v2/pay/ide_user_ent_usage", () => page())
-  const hooks = await TraeCNAuthPlugin({ client: {} })
+  const hooks = await TraeCNAuthPlugin({ client: {}, ...(magpie ? { magpie } : {}) })
   return { hooks, auth: signedIn({ api: ENT, host: ENT, ...extra }) }
 }
+
+// optionWith is a plugin's magpie.option source for the Credits first switch.
+const optionWith = (on) => ({ option: (provider, key) => (provider === "trae-cn" && key === "credits_first" ? (typeof on === "function" ? on() : on) : undefined) })
 
 const CN = _internal.SITES["trae-cn"]
 const GLOBAL = _internal.SITES["trae-global"]
@@ -191,13 +196,409 @@ function consoleApart() {
   const saved = []
   return { saved, client: { auth: { set: async ({ body }) => { saved.push(body) } } } }
 }
-async function chat(client, auth) {
-  const hooks = await TraeCNAuthPlugin({ client })
+async function chat(client, auth, magpie = null) {
+  const hooks = await TraeCNAuthPlugin({ client, ...(magpie ? { magpie } : {}) })
   const opts = await hooks.auth.loader(async () => auth)
   return opts.fetch(opts.baseURL + "/chat/completions", { method: "POST", body: JSON.stringify({ model: "glm-5", messages: [{ role: "user", content: "hi" }] }) })
 }
 const ok = () => sse([["output", { response: "ok" }], ["done", {}]])
 const chats = () => f.seen.filter((r) => r.path.endsWith("/api/agent/v3/llm_utils_chat")).map((r) => r.path)
+
+test("Credits first is a Trae CN switch, and Trae Global declares none", async () => {
+  const cn = await TraeCNAuthPlugin({ client: {} })
+  const opt = cn.auth.options?.find((o) => o.key === "credits_first")
+  expect(opt?.labels?.zh).toBe("积分优先")
+  expect(opt?.placement).toBe("top")
+  expect(opt?.default ?? false).toBe(false)
+  const gl = await TraeGlobalAuthPlugin({ client: {} })
+  expect(gl.auth.options ?? []).toEqual([])
+})
+
+test("Credits first hides enterprise-only models and reads again when toggled", async () => {
+  f = fakeTrae()
+  let on = false
+  const enterpriseOnly = { config_name: "DeepSeek-V4.1-Flash-1214", usage: "chat_completion", config_source: 2, is_preset: false, status: true, display_config: { display_name: "DeepSeek-V4.1-Flash-1214" } }
+  const consumer = { config_name: "deepseek-v4.1-flash-1214", usage: "chat_completion", config_source: 1, is_preset: true, status: true, display_config: { display_name: "DeepSeek-V4.1-Flash-1214" } }
+  f.route("POST /api/ide/v1/batch_get_detail_param", () => json({ function_configs: [{ function: "chat_v3", config_info_list: [enterpriseOnly, consumer] }] }))
+  const hooks = await TraeCNAuthPlugin({ client: {}, magpie: optionWith(() => on) })
+  const auth = signedIn({ api: ENT, host: ENT })
+  const off = await hooks.provider.models({ models: {} }, { auth })
+  expect(Object.keys(off).sort()).toEqual(["DeepSeek-V4.1-Flash-1214", "deepseek-v4.1-flash-1214"])
+  on = true
+  const ms = await hooks.provider.models({ models: {} }, { auth })
+  expect(Object.keys(ms)).toEqual(["deepseek-v4.1-flash-1214"])
+})
+
+test("Credits first sends an enterprise console seat's chats to the consumer gateway", async () => {
+  const { saved, client } = consoleApart()
+  f.route("POST /console/api/agent/v3/llm_utils_chat", ok)
+  f.route("POST /api/agent/v3/llm_utils_chat", ok)
+  const res = await chat(client, signedIn({ api: ENT, host: ENT }), optionWith(true))
+  expect(res.status).toBe(200)
+  expect(chats()).toEqual(["/api/agent/v3/llm_utils_chat"])
+  expect(saved).toEqual([])
+})
+
+test("Credits first is read on each request, and turning it off goes back to the console", async () => {
+  const { saved, client } = consoleApart()
+  f.route("POST /console/api/agent/v3/llm_utils_chat", ok)
+  f.route("POST /api/agent/v3/llm_utils_chat", ok)
+  let on = false
+  const hooks = await TraeCNAuthPlugin({ client, magpie: optionWith(() => on) })
+  const opts = await hooks.auth.loader(async () => signedIn({ api: ENT, host: ENT }))
+  const go = () => opts.fetch(opts.baseURL + "/chat/completions", { method: "POST", body: JSON.stringify({ model: "glm-5", messages: [{ role: "user", content: "hi" }] }) })
+  await go()
+  on = true
+  await go()
+  on = false
+  await go()
+  expect(chats()).toEqual(["/console/api/agent/v3/llm_utils_chat", "/api/agent/v3/llm_utils_chat", "/console/api/agent/v3/llm_utils_chat"])
+  expect(saved).toEqual([])
+})
+
+for (const [how, refusal] of [
+  ["as a 403", () => json({ code: 4011, message: "access_rejected [U002]" }, 403)],
+  ["as a stream's error", () => sse([["error", { code: 4011, message: "access_rejected [U002]" }]])],
+]) {
+  test(`Credits first falls back to the console when the consumer gateway rejects the seat (4011 access_rejected ${how})`, async () => {
+    const { saved, client } = consoleApart()
+    f.route("POST /console/api/agent/v3/llm_utils_chat", ok)
+    f.route("POST /api/agent/v3/llm_utils_chat", refusal)
+    const hooks = await TraeCNAuthPlugin({ client, magpie: optionWith(true) })
+    const opts = await hooks.auth.loader(async () => signedIn({ api: ENT, host: ENT }))
+    const go = () => opts.fetch(opts.baseURL + "/chat/completions", { method: "POST", body: JSON.stringify({ model: "glm-5", messages: [{ role: "user", content: "hi" }] }) })
+    const res = await go()
+    expect(res.status).toBe(200)
+    expect(await res.text()).toContain("ok")
+    expect(chats()).toEqual(["/api/agent/v3/llm_utils_chat", "/console/api/agent/v3/llm_utils_chat"])
+    expect(saved).toEqual([])
+    // this run remembers the refusal: the next request goes to the console at once
+    f.seen.length = 0
+    const again = await go()
+    expect(again.status).toBe(200)
+    expect(chats()).toEqual(["/console/api/agent/v3/llm_utils_chat"])
+  })
+}
+
+test("Credits first asks a console that took the seat back under the console's spelling of the consumer id (1214)", async () => {
+  const { saved, client } = consoleApart()
+  const modelEntry = (id) => ({
+    config_name: id, usage: "chat_completion", config_source: 1, is_preset: true, status: true,
+    display_config: { display_name: "DeepSeek-V4.1-Flash-1214" },
+    model_detail_list: [{ model_name: id + "__dev", max_tokens: 32768 }, { model_name: id + "__max", max_tokens: 32768 }],
+    context_window_tokens: { dev: 200000, max: 400000 },
+  })
+  // the consumer gateway lists it lowercase, the console uppercase
+  f.route("POST /api/ide/v1/batch_get_detail_param", () => json({ function_configs: [{ function: "chat_v3", config_info_list: [modelEntry("deepseek-v4.1-flash-1214")] }] }))
+  f.route("POST /console/api/ide/v1/batch_get_detail_param", () => json({ function_configs: [{ function: "chat_v3", config_info_list: [modelEntry("DeepSeek-V4.1-Flash-1214")] }] }))
+  const asked = []
+  f.route("POST /console/api/agent/v3/llm_utils_chat", (r) => {
+    asked.push(r.json)
+    // the console answers 4001 param invalid, as it does, to any other spelling
+    return r.json?.config_name === "DeepSeek-V4.1-Flash-1214" ? ok() : json({ code: 4001, message: "param invalid" }, 400)
+  })
+  f.route("POST /api/agent/v3/llm_utils_chat", () => json({ code: 4011, message: "access_rejected [U002]" }, 403))
+  const hooks = await TraeCNAuthPlugin({ client, magpie: optionWith(true) })
+  // an enterprise seat's sign-in often carries no uid or name
+  const auth = signedIn({ uid: "", name: undefined, api: ENT, host: ENT })
+  // the consumer list is what Credits first offers the seat
+  const ms = await hooks.provider.models({ models: {} }, { auth })
+  expect(Object.keys(ms).sort()).toEqual(["deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214-max"])
+  const opts = await hooks.auth.loader(async () => auth)
+  const go = (model) => opts.fetch(opts.baseURL + "/chat/completions", { method: "POST", body: JSON.stringify({ model, messages: [{ role: "user", content: "hi" }] }) })
+  const res = await go("deepseek-v4.1-flash-1214-max")
+  expect(res.status).toBe(200)
+  expect(await res.text()).toContain("ok")
+  expect(chats()).toEqual(["/api/agent/v3/llm_utils_chat", "/console/api/agent/v3/llm_utils_chat"])
+  expect(asked.length).toBe(1)
+  expect(asked[0].config_name).toBe("DeepSeek-V4.1-Flash-1214")
+  expect(asked[0].model).toBe("DeepSeek-V4.1-Flash-1214")
+  expect(asked[0].model_name).toBe("DeepSeek-V4.1-Flash-1214__max")
+  // the next request goes straight to the console, plain id mapped too
+  f.seen.length = 0
+  const plain = await go("deepseek-v4.1-flash-1214")
+  expect(plain.status).toBe(200)
+  expect(chats()).toEqual(["/console/api/agent/v3/llm_utils_chat"])
+  expect(asked.length).toBe(2)
+  expect(asked[1].config_name).toBe("DeepSeek-V4.1-Flash-1214")
+  expect(asked[1].model).toBe("DeepSeek-V4.1-Flash-1214")
+  expect(asked[1].model_name).toBe("DeepSeek-V4.1-Flash-1214__dev")
+  expect(saved).toEqual([])
+})
+
+test("Credits first falls back to the console's v5 when the billing host refuses every function (5900000)", async () => {
+  const { saved, client } = consoleApart()
+  const entry = (id) => ({ config_name: id, usage: "chat_completion", config_source: 1, is_preset: true, status: true, display_config: { display_name: "DeepSeek-V4.1-Flash-1214" },
+    model_detail_list: [{ model_name: id + "__dev", max_tokens: 32768 }], context_window_tokens: { dev: 200000, max: 400000 } })
+  const menu = () => json({ function_configs: [{ function: "chat_v3", config_info_list: [entry("DeepSeek-V4.1-Flash-1214"), entry("deepseek-v4.1-flash-1214")] }] })
+  f.route("POST /api/ide/v1/batch_get_detail_param", () => json({ code: 1001, message: "We're sorry, but we are not able to authenticate you." }, 401))
+  f.route("POST /console/api/ide/v1/batch_get_detail_param", menu)
+  const wire = (pairs) => pairs.map(([event, data]) => `event: ${event}
+data: ${JSON.stringify({ event, ...data })}
+
+`).join("")
+  const ok5 = () => new Response(wire([["output_text_delta", { delta: "ok" }], ["request_completion", { status: "completed", finish_reason: "stop" }]]), { headers: { "content-type": "text/event-stream" } })
+  const decode = (r) => {
+    const raw = Buffer.from(r.text, "base64")
+    const key = Buffer.from("6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955", "hex")
+    const salt = Buffer.from(r.headers.get("x-request-pin"), "hex")
+    for (let i = 0; i < 8; i++) key[i] ^= salt[i]
+    const d = createDecipheriv("aes-256-gcm", key, raw.subarray(0, 12))
+    d.setAAD(Buffer.from(String(r.headers.get("x-requested-at")), "ascii"))
+    d.setAuthTag(raw.subarray(raw.length - 16))
+    return JSON.parse(Buffer.concat([d.update(raw.subarray(12, raw.length - 16)), d.final()]).toString("utf8"))
+  }
+  const asked = []
+  f.route("POST /api/agent/v5/generate", (r) => {
+    asked.push(["billing", decode(r).run_context.agent.config_name])
+    return json({ code: 5900000, message: "V5 request failed" }, 500)
+  })
+  f.route("POST /console/api/agent/v5/generate", (r) => {
+    asked.push(["console", decode(r).run_context.agent.config_name])
+    return ok5()
+  })
+  const hooks = await TraeCNAuthPlugin({ client, magpie: optionWith(true) })
+  const auth = signedIn({ uid: "", name: undefined, api: ENT, host: ENT })
+  const opts = await hooks.auth.loader(async () => auth)
+  const go = () => opts.fetch(opts.baseURL + "/chat/completions", { method: "POST", body: JSON.stringify({ model: "DeepSeek-V4.1-Flash-1214", messages: [{ role: "user", content: "hi" }] }) })
+  const res = await go()
+  expect(res.status).toBe(200)
+  expect(await res.text()).toContain("ok")
+  expect(asked[0]).toEqual(["billing", "deepseek-v4.1-flash-1214"])
+  expect(asked.at(-1)).toEqual(["console", "DeepSeek-V4.1-Flash-1214"])
+  expect(asked.filter(([h]) => h === "console")).toHaveLength(1)
+  // the refusal is remembered for an hour: the next turn asks the console first
+  asked.length = 0
+  const again = await go()
+  expect(again.status).toBe(200)
+  expect(asked).toEqual([["console", "DeepSeek-V4.1-Flash-1214"]])
+  expect(saved).toEqual([])
+})
+
+test("Credits first asks v5 under the consumer's spelling when its list fell back to the console (5900000)", async () => {
+  const { saved, client } = consoleApart()
+  const entry = (id, display) => ({ config_name: id, usage: "chat_completion", config_source: 1, is_preset: true, status: true, display_config: { display_name: display },
+    model_detail_list: [{ model_name: id + "__dev", max_tokens: 32768 }], context_window_tokens: { dev: 200000, max: 400000 } })
+  f.route("POST /api/ide/v1/batch_get_detail_param", () => json({ code: 1001, message: "We're sorry, but we are not able to authenticate you." }, 401))
+  f.route("POST /console/api/ide/v1/batch_get_detail_param", () => json({ function_configs: [{ function: "chat_v3", config_info_list: [entry("DeepSeek-V4.1-Flash-1214", "DeepSeek-V4.1-Flash-1214"), entry("deepseek-v4.1-flash-1214", "DeepSeek-V4.1-Flash-1214")] }] }))
+  const wire = (pairs) => pairs.map(([event, data]) => `event: ${event}
+data: ${JSON.stringify({ event, ...data })}
+
+`).join("")
+  const asked = []
+  f.route("POST /api/agent/v5/generate", (r) => {
+    const raw = Buffer.from(r.text, "base64")
+    const key = Buffer.from("6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955", "hex")
+    const salt = Buffer.from(r.headers.get("x-request-pin"), "hex")
+    for (let i = 0; i < 8; i++) key[i] ^= salt[i]
+    const d = createDecipheriv("aes-256-gcm", key, raw.subarray(0, 12))
+    d.setAAD(Buffer.from(String(r.headers.get("x-requested-at")), "ascii"))
+    d.setAuthTag(raw.subarray(raw.length - 16))
+    const t = JSON.parse(Buffer.concat([d.update(raw.subarray(12, raw.length - 16)), d.final()]).toString("utf8"))
+    asked.push(t.run_context.agent.config_name)
+    return new Response(wire([["output_text_delta", { delta: "ok" }], ["request_completion", { status: "completed", finish_reason: "stop" }]]), { headers: { "content-type": "text/event-stream" } })
+  })
+  const hooks = await TraeCNAuthPlugin({ client, magpie: optionWith(true) })
+  const auth = signedIn({ uid: "", name: undefined, api: ENT, host: ENT })
+  const opts = await hooks.auth.loader(async () => auth)
+  const res = await opts.fetch(opts.baseURL + "/chat/completions", { method: "POST", body: JSON.stringify({ model: "DeepSeek-V4.1-Flash-1214", messages: [{ role: "user", content: "hi" }] }) })
+  expect(res.status).toBe(200)
+  expect(await res.text()).toContain("ok")
+  expect(asked).toEqual(["deepseek-v4.1-flash-1214"])
+  expect(saved).toEqual([])
+})
+
+test("Credits first advertises the consumer spelling of 1214 when its list fell back to the console", async () => {
+  const { client } = consoleApart()
+  const entry = (id) => ({ config_name: id, usage: "chat_completion", config_source: 1, is_preset: true, status: true, display_config: { display_name: "DeepSeek-V4.1-Flash-1214" },
+    model_detail_list: [{ model_name: id + "__dev", max_tokens: 32768 }, { model_name: id + "__max", max_tokens: 32768 }], context_window_tokens: { dev: 200000, max: 400000 } })
+  const menu = () => json({ function_configs: [{ function: "chat_v3", config_info_list: [entry("DeepSeek-V4.1-Flash-1214")] }] })
+  f.route("POST /api/ide/v1/batch_get_detail_param", () => json({ code: 1001, message: "We're sorry, but we are not able to authenticate you." }, 401))
+  f.route("POST /console/api/ide/v1/batch_get_detail_param", menu)
+  const hooks = await TraeCNAuthPlugin({ client, magpie: optionWith(true) })
+  const ms = await hooks.provider.models({ models: {} }, { auth: signedIn({ uid: "", name: undefined, api: ENT, host: ENT }) })
+  expect(Object.keys(ms).sort()).toEqual(["deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214-max"])
+  expect(ms["deepseek-v4.1-flash-1214"].api.id).toBe("deepseek-v4.1-flash-1214")
+})
+
+test("Credits first reads an enterprise seat's list on its console when the consumer gateway answers it 401 1001 (2026-12-28)", async () => {
+  const { saved, client } = consoleApart()
+  const preset = { config_name: "glm-5.4", usage: "chat_completion", config_source: 1, is_preset: true, status: true, display_config: { display_name: "GLM-5.4" } }
+  const enterpriseOnly = { config_name: "DeepSeek-V4.1-Flash-1214", usage: "chat_completion", config_source: 2, is_preset: false, status: true, display_config: { display_name: "DeepSeek-V4.1-Flash-1214" } }
+  // the consumer gateway now turns an enterprise seat's sign-in away from the
+  // IDE list with 401 code 1001; the console answers the same sign-in
+  f.route("POST /api/ide/v1/batch_get_detail_param", () => json({ code: 1001, message: "We're sorry, but we are not able to authenticate you." }, 401))
+  f.route("POST /console/api/ide/v1/batch_get_detail_param", () => json({ function_configs: [{ function: "chat_v3", config_info_list: [enterpriseOnly, preset] }] }))
+  const hooks = await TraeCNAuthPlugin({ client, magpie: optionWith(true) })
+  const auth = signedIn({ uid: "", name: undefined, api: ENT, host: ENT })
+  const ms = await hooks.provider.models({ models: {} }, { auth })
+  expect(Object.keys(ms)).toEqual(["glm-5.4"])
+  const lists = f.seen.filter((r) => r.path.endsWith("/api/ide/v1/batch_get_detail_param")).map((r) => r.path)
+  expect(lists).toContain("/api/ide/v1/batch_get_detail_param")
+  expect(lists).toContain("/console/api/ide/v1/batch_get_detail_param")
+  expect(saved).toEqual([])
+})
+
+test("Credits first asks the agent task for an enterprise seat before falling back to the console", async () => {
+  const { saved, client } = consoleApart()
+  f.route("POST /console/api/agent/v3/llm_utils_chat", ok)
+  f.route("POST /api/agent/v3/llm_utils_chat", () => json({ code: 4011, message: "access_rejected [U002]" }, 403))
+  f.route("POST /api/agent/v3/create_agent_task", () => sse([["thought", { thought: "via task" }], ["turn_completion", { task_completion: true }]]))
+  const hooks = await TraeCNAuthPlugin({ client, magpie: optionWith(true) })
+  const opts = await hooks.auth.loader(async () => signedIn({ api: ENT, host: ENT }))
+  const go = () => opts.fetch(opts.baseURL + "/chat/completions", { method: "POST", body: JSON.stringify({ model: "glm-5", messages: [{ role: "user", content: "hi" }] }) })
+  const res = await go()
+  expect(res.status).toBe(200)
+  expect(await res.text()).toContain("via task")
+  expect(f.seen.some((r) => r.path === "/api/agent/v3/create_agent_task")).toBe(true)
+  expect(chats()).toEqual(["/api/agent/v3/llm_utils_chat"])
+  expect(saved).toEqual([])
+})
+
+test("Credits first falls back to the console for one turn the agent task refused as too large (4011 access_rejected [U001]), the account not refused", async () => {
+  const { saved, client } = consoleApart()
+  f.route("POST /console/api/agent/v3/llm_utils_chat", ok)
+  f.route("POST /api/agent/v3/llm_utils_chat", () => json({ code: 4011, message: "access_rejected [U002]" }, 403))
+  let tasks = 0
+  f.route("POST /api/agent/v3/create_agent_task", () =>
+    ++tasks === 1
+      ? json({ code: 4011, message: "access_rejected [U001]" }, 403)
+      : sse([["thought", { thought: "via task" }], ["turn_completion", { task_completion: true }]]))
+  const hooks = await TraeCNAuthPlugin({ client, magpie: optionWith(true) })
+  const opts = await hooks.auth.loader(async () => signedIn({ api: ENT, host: ENT }))
+  const go = () => opts.fetch(opts.baseURL + "/chat/completions", { method: "POST", body: JSON.stringify({ model: "glm-5", messages: [{ role: "user", content: "hi" }] }) })
+  const res = await go()
+  expect(res.status).toBe(200)
+  expect(await res.text()).toContain("ok")
+  expect(chats()).toEqual(["/api/agent/v3/llm_utils_chat", "/console/api/agent/v3/llm_utils_chat"])
+  expect(saved).toEqual([])
+  // the next turn asks the task first again, not the console at once
+  f.seen.length = 0
+  const again = await go()
+  expect(again.status).toBe(200)
+  expect(await again.text()).toContain("via task")
+  expect(chats()).toEqual(["/api/agent/v3/llm_utils_chat"])
+  expect(f.seen.filter((r) => r.path === "/api/agent/v3/create_agent_task")).toHaveLength(1)
+  expect(saved).toEqual([])
+})
+
+test("Credits first asks the console under its own spelling when a task refusal for size falls back for that one turn (1214)", async () => {
+  const { saved, client } = consoleApart()
+  const modelEntry = (id) => ({
+    config_name: id, usage: "chat_completion", config_source: 1, is_preset: true, status: true,
+    display_config: { display_name: "DeepSeek-V4.1-Flash-1214" },
+    model_detail_list: [{ model_name: id + "__dev", max_tokens: 32768 }, { model_name: id + "__max", max_tokens: 32768 }],
+    context_window_tokens: { dev: 200000, max: 400000 },
+  })
+  f.route("POST /api/ide/v1/batch_get_detail_param", () => json({ function_configs: [{ function: "chat_v3", config_info_list: [modelEntry("deepseek-v4.1-flash-1214")] }] }))
+  f.route("POST /console/api/ide/v1/batch_get_detail_param", () => json({ function_configs: [{ function: "chat_v3", config_info_list: [modelEntry("DeepSeek-V4.1-Flash-1214")] }] }))
+  const asked = []
+  f.route("POST /console/api/agent/v3/llm_utils_chat", (r) => {
+    asked.push(r.json)
+    // the console answers 4001 param invalid to the consumer's lowercase spelling
+    return r.json?.config_name === "DeepSeek-V4.1-Flash-1214" ? ok() : json({ code: 4001, message: "param invalid" }, 400)
+  })
+  f.route("POST /api/agent/v3/llm_utils_chat", () => json({ code: 4011, message: "access_rejected [U002]" }, 403))
+  let tasks = 0
+  f.route("POST /api/agent/v3/create_agent_task", () =>
+    ++tasks === 1
+      ? json({ code: 4011, message: "access_rejected [U001]" }, 403)
+      : sse([["thought", { thought: "via task" }], ["turn_completion", { task_completion: true }]]))
+  const hooks = await TraeCNAuthPlugin({ client, magpie: optionWith(true) })
+  const auth = signedIn({ uid: "", name: undefined, api: ENT, host: ENT })
+  const ms = await hooks.provider.models({ models: {} }, { auth })
+  expect(Object.keys(ms).sort()).toEqual(["deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214-max"])
+  const opts = await hooks.auth.loader(async () => auth)
+  const go = () => opts.fetch(opts.baseURL + "/chat/completions", { method: "POST", body: JSON.stringify({ model: "deepseek-v4.1-flash-1214-max", messages: [{ role: "user", content: "hi" }] }) })
+  const res = await go()
+  expect(res.status).toBe(200)
+  expect(await res.text()).toContain("ok")
+  expect(asked).toHaveLength(1)
+  expect(asked[0].config_name).toBe("DeepSeek-V4.1-Flash-1214")
+  expect(asked[0].model_name).toBe("DeepSeek-V4.1-Flash-1214__max")
+  expect(chats()).toEqual(["/api/agent/v3/llm_utils_chat", "/console/api/agent/v3/llm_utils_chat"])
+  expect(saved).toEqual([])
+  // the next turn asks the task again and spends credits, not the console
+  f.seen.length = 0
+  const again = await go()
+  expect(again.status).toBe(200)
+  expect(await again.text()).toContain("via task")
+  expect(asked).toHaveLength(1)
+  expect(saved).toEqual([])
+})
+
+test("Credits first rotates the conversation_id when the console ends on a stuck 4011", async () => {
+  const { client } = consoleApart()
+  f.route("POST /api/agent/v3/llm_utils_chat", () => json({ code: 4011, message: "access_rejected [U002]" }, 403))
+  f.route("POST /api/agent/v3/create_agent_task", () => sse([["error", { code: 4008, message: "no credits" }]]))
+  const consoleAsks = []
+  f.route("POST /console/api/agent/v3/llm_utils_chat", (r) => {
+    consoleAsks.push(r.json)
+    // the first conversation id is the stuck one; a rotated id answers
+    return consoleAsks.length === 1 ? sse([["error", { code: 4011, message: "limited" }]]) : ok()
+  })
+  const auth = signedIn({ uid: "u-1", api: ENT, host: ENT })
+  const res = await chat(client, auth, optionWith(true))
+  expect(res.status).toBe(200)
+  expect(await res.text()).toContain("ok")
+  expect(consoleAsks).toHaveLength(2)
+  expect(consoleAsks[0].session_id).toMatch(/^[0-9a-f-]{36}$/)
+  expect(consoleAsks[1].session_id).not.toBe(consoleAsks[0].session_id)
+  expect(consoleAsks[1].conversation_id).toBe(consoleAsks[1].session_id)
+  expect(f.seen.filter((r) => r.path === "/api/agent/v3/create_agent_task")).toHaveLength(1)
+})
+
+test("Credits first rotates the conversation_id when the agent task ends on 4011 and spends credits on the retry", async () => {
+  const { saved, client } = consoleApart()
+  f.route("POST /api/agent/v3/llm_utils_chat", () => json({ code: 4011, message: "access_rejected [U002]" }, 403))
+  f.route("POST /console/api/agent/v3/llm_utils_chat", ok)
+  const taskBodies = []
+  f.route("POST /api/agent/v3/create_agent_task", (r) => {
+    taskBodies.push(JSON.parse(unseal(r.text, r.headers.get("x-request-pin"), r.headers.get("x-requested-at"))))
+    return taskBodies.length === 1
+      ? sse([["error", { code: 4011, message: "We're sorry, your requests have exceeded the rate limit." }]])
+      : sse([["thought", { thought: "via task" }], ["turn_completion", { task_completion: true }]])
+  })
+  const res = await chat(client, signedIn({ uid: "u-1", api: ENT, host: ENT }), optionWith(true))
+  expect(res.status).toBe(200)
+  expect(await res.text()).toContain("via task")
+  expect(taskBodies).toHaveLength(2)
+  expect(taskBodies[0].conversation_id).toMatch(/^[0-9a-f-]{36}$/)
+  expect(taskBodies[1].conversation_id).not.toBe(taskBodies[0].conversation_id)
+  expect(taskBodies[1].session_id).not.toBe(taskBodies[1].conversation_id)
+  // the rotated conversation answers on the task: the console seat pool isn't used
+  expect(chats()).toEqual(["/api/agent/v3/llm_utils_chat", "/api/agent/v3/llm_utils_chat"])
+  expect(saved).toEqual([])
+})
+
+test("a personal account the consumer gateway turns away (4011 access_rejected) is skipped, not reported as a plain rate limit", async () => {
+  const { saved, client } = consoleApart()
+  f.route("POST /api/agent/v3/llm_utils_chat", () => json({ code: 4011, message: "access_rejected [U002]" }, 403))
+  const hooks = await TraeCNAuthPlugin({ client, magpie: optionWith(true) })
+  const opts = await hooks.auth.loader(async () => signedIn({}))
+  const go = () => opts.fetch(opts.baseURL + "/chat/completions", { method: "POST", body: JSON.stringify({ model: "glm-5", messages: [{ role: "user", content: "hi" }] }) })
+  const res = await go()
+  expect(res.status).toBe(429)
+  const body = await res.text()
+  expect(body).toContain("access_rejected")
+  expect(body).toContain("not a rate limit")
+  expect(res.headers.get("retry-after")).toBe("1800")
+  expect(saved).toEqual([])
+  // skipped locally: the next request doesn't ask Trae again
+  const before = f.seen.length
+  const again = await go()
+  expect(again.status).toBe(429)
+  expect(await again.text()).toContain("access_rejected")
+  expect(f.seen.length).toBe(before)
+})
+
+test("Credits first leaves a custom enterprise model host alone", async () => {
+  f = fakeTrae()
+  const hooks = await TraeCNAuthPlugin({ client: {}, magpie: optionWith(true) })
+  const opts = await hooks.auth.loader(async () => signedIn({ api: "https://ent-acme.trae.cn", host: "https://ent-acme.trae.cn" }))
+  const e = await opts.fetch(opts.baseURL + "/chat/completions", { method: "POST", body: JSON.stringify({ model: "glm-5", messages: [{ role: "user", content: "hi" }] }) }).catch((e) => e)
+  expect(String(e?.message)).toContain("https://ent-acme.trae.cn/api/agent/v3/llm_utils_chat")
+})
 
 test("a seat whose console takes chats chats there, and nothing is marked", async () => {
   const { saved, client } = consoleApart()
@@ -330,6 +731,42 @@ test("an enterprise account's usage is its console's seat pool, in yuan", async 
   expect(u.signIn).toBe("renewed")
   expect(u.balance).toBeUndefined() // the window carries the count
   expect(u.windows).toEqual([seatWindow(), creditsWindow])
+})
+
+test("Credits first shows Seat Usage aside and routes on Credits", async () => {
+  const { hooks, auth } = await enterpriseHooks({}, optionWith(true))
+  const u = await hooks.auth.usage(async () => auth)
+  const creditsRoutable = { ...creditsWindow }
+  delete creditsRoutable.aside
+  expect(u.plan).toBe("Enterprise")
+  expect(u.balance).toBeUndefined()
+  expect(u.windows).toEqual([{ ...seatWindow(), aside: true }, creditsRoutable])
+})
+
+test("Credits first doesn't route on the seat pool when the credits page fails", async () => {
+  const { hooks, auth } = await enterpriseHooks({}, optionWith(true))
+  f.route("POST /trae/api/v2/pay/ide_user_ent_usage", () => json({}, 500))
+  const u = await hooks.auth.usage(async () => auth)
+  expect(u.error).toContain("Credits first is on")
+  expect(u.windows).toBeUndefined()
+})
+
+test("Credits first reports an expired sign-in when the credits page refuses it", async () => {
+  const { hooks, auth } = await enterpriseHooks({}, optionWith(true))
+  f.route("POST /trae/api/v2/pay/ide_user_ent_usage", () => json({ code: 1001, message: "not login" }, 401))
+  const u = await hooks.auth.usage(async () => auth)
+  expect(u.signIn).toBe("expired")
+  expect(u.windows).toBeUndefined()
+})
+
+test("Credits first doesn't take an unlimited seat pool over finite credits", async () => {
+  const { hooks, auth } = await enterpriseHooks({}, optionWith(true))
+  f.route("POST /trae/gtm/tob/api/v1/config/get_personal_quota", () => quota({ seat_pool_currency_quota: 9999999999 }))
+  const u = await hooks.auth.usage(async () => auth)
+  const creditsRoutable = { ...creditsWindow }
+  delete creditsRoutable.aside
+  expect(u.balance).toBeUndefined()
+  expect(u.windows).toEqual([creditsRoutable])
 })
 
 test("an enterprise account that spent nothing shows the whole pool", async () => {
@@ -771,8 +1208,8 @@ test("two enterprise seats without uid or name get their own conversation_id", a
     sessions.push(r.json.session_id)
     return ok()
   })
-  // an enterprise seat's console sign-in carries no uid or name: the id its
-  // token names, else its device, keeps its conversations its own
+  // an enterprise seat's sign-in often carries no uid or name: the token's
+  // id names it, else its device
   const seat = (access, deviceId) => signedIn({ uid: "", accountId: "", name: undefined, access, deviceId, api: ENT, host: ENT })
   const a = seat(jwtOf({ data: { id: 101, email: "a@example.com" } }), "111111111111111111")
   const b = seat(jwtOf({ data: { id: 202, email: "b@example.com" } }), "222222222222222222")
@@ -783,16 +1220,54 @@ test("two enterprise seats without uid or name get their own conversation_id", a
   expect(new Set(sessions).size).toBe(3)
 })
 
-test("two such seats signed in on one device are told apart by the id their tokens name, whatever the token", async () => {
+test("two enterprise seats without uid or name rotate to different conversation_ids", async () => {
   const { client } = consoleApart()
-  const sessions = []
-  f.route("POST /console/api/agent/v3/llm_utils_chat", (r) => {
-    sessions.push(r.json.session_id)
-    return ok()
+  f.route("POST /api/agent/v3/llm_utils_chat", () => json({ code: 4011, message: "access_rejected [U002]" }, 403))
+  const taskBodies = []
+  f.route("POST /api/agent/v3/create_agent_task", (r) => {
+    taskBodies.push(JSON.parse(unseal(r.text, r.headers.get("x-request-pin"), r.headers.get("x-requested-at"))))
+    // each account's first ask ends on 4011; its rotated ask answers
+    return taskBodies.length % 2 === 1
+      ? sse([["error", { code: 4011, message: "We're sorry, your requests have exceeded the rate limit." }]])
+      : sse([["thought", { thought: "via task" }], ["turn_completion", { task_completion: true }]])
   })
-  const seat = (data) => signedIn({ uid: "", accountId: "", name: undefined, access: jwtOf({ data }), deviceId: "111111111111111111", api: ENT, host: ENT })
-  // the last is the first seat again, on a token made anew
-  for (const data of [{ id: 101 }, { id: 202 }, { id: 101, at: "later" }]) expect((await chat(client, seat(data))).status).toBe(200)
-  expect(sessions[1]).not.toBe(sessions[0])
-  expect(sessions[2]).toBe(sessions[0])
+  const seat = (access, deviceId) => signedIn({ uid: "", accountId: "", name: undefined, access, deviceId, api: ENT, host: ENT })
+  const a = seat(jwtOf({ data: { id: 101, email: "a@example.com" } }), "111111111111111111")
+  const b = seat(jwtOf({ data: { id: 202, email: "b@example.com" } }), "222222222222222222")
+  expect((await chat(client, a, optionWith(true))).status).toBe(200)
+  expect((await chat(client, b, optionWith(true))).status).toBe(200)
+  expect(taskBodies).toHaveLength(4)
+  // each seat starts on its own conversation and rotates to its own id
+  expect(taskBodies[0].conversation_id).not.toBe(taskBodies[2].conversation_id)
+  expect(taskBodies[1].conversation_id).not.toBe(taskBodies[0].conversation_id)
+  expect(taskBodies[3].conversation_id).not.toBe(taskBodies[2].conversation_id)
+  expect(taskBodies[1].conversation_id).not.toBe(taskBodies[3].conversation_id)
+})
+
+test("Credits first falls back to the console on a task 1005 for seats without uid or name, each on its own", async () => {
+  const { client } = consoleApart()
+  f.route("POST /api/agent/v3/llm_utils_chat", () => json({ code: 4011, message: "access_rejected [U002]" }, 403))
+  f.route("POST /api/agent/v3/create_agent_task", () => sse([["error", { code: 1005, message: "model not in plan" }]]))
+  f.route("POST /console/api/agent/v3/llm_utils_chat", ok)
+  const seat = (id, deviceId) => signedIn({ uid: "", accountId: "", name: undefined, access: jwtOf({ data: { id } }), deviceId, api: ENT, host: ENT })
+  const a = seat(101, "111111111111111111")
+  const b = seat(202, "222222222222222222")
+  // one run: a falls back to the console on 1005 and stays there; b still asks
+  // the consumer gateway and the task first, so a's mark is keyed to a alone
+  const hooks = await TraeCNAuthPlugin({ client, magpie: optionWith(true) })
+  const optsA = await hooks.auth.loader(async () => a)
+  const optsB = await hooks.auth.loader(async () => b)
+  const go = (opts) => opts.fetch(opts.baseURL + "/chat/completions", { method: "POST", body: JSON.stringify({ model: "glm-5", messages: [{ role: "user", content: "hi" }] }) })
+  const first = await go(optsA)
+  expect(first.status).toBe(200)
+  expect(await first.text()).toContain("ok")
+  expect(chats()).toEqual(["/api/agent/v3/llm_utils_chat", "/console/api/agent/v3/llm_utils_chat"])
+  f.seen.length = 0
+  const again = await go(optsA)
+  expect(again.status).toBe(200)
+  expect(chats()).toEqual(["/console/api/agent/v3/llm_utils_chat"])
+  f.seen.length = 0
+  const other = await go(optsB)
+  expect(other.status).toBe(200)
+  expect(chats()).toEqual(["/api/agent/v3/llm_utils_chat", "/console/api/agent/v3/llm_utils_chat"])
 })
