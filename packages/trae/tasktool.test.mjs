@@ -200,25 +200,45 @@ const prompts = (req) => {
   expect(new Set(all).size).toBe(1)
   return all[0]
 }
-test("the prompt is the system's words and the conversation, with no tool note (plugins#2956, #3011)", () => {
+test("the prompt is the system's words and the conversation: tools go as the MCP list, not a note", () => {
   const messages = [{ role: "system", content: "rules" }, { role: "user", content: "hi" }]
-  const p = prompts({ messages, tools: DSH })
-  expect(p).toBe("rules\n\nUser: hi")
-  expect(p).not.toContain("Available tools")
-  // the system's words ride in the prompt: raw_rules past its limit are dropped
+  // 0.2.89-0.2.93 ended the prompt with an "Available tools" note; a model
+  // could read it as conversation text and repeat it, and its run_mcp
+  // instruction contradicted the client's own prompt (plugins#2956, 0.2.94)
+  for (const req of [{ messages, tools: DSH }, { messages, tools: DSH, tool_choice: { type: "function", function: { name: "read" } } }]) {
+    const p = prompts(req)
+    expect(p).toBe("rules\n\nUser: hi")
+    expect(p).not.toMatch(/Available tools|run_mcp/)
+  }
+  // the tools are still declared as the client's MCP server
   const b = v3Body({ model: "m", messages, tools: DSH }, account, "m")
-  expect(b.raw_rules).toEqual([])
-  expect(JSON.parse(b.render_context.variables).custom_agent_prompt).toBe("rules")
-  // the tools still go as the MCP server "client"; a named one only that one
   expect(b.mcp_tool_name).toEqual({ client: DSH.map((t) => t.function.name) })
-  const named = v3Body({ model: "m", messages, tools: DSH, tool_choice: { type: "function", function: { name: "read" } } }, account, "m")
-  expect(named.mcp_tool_name).toEqual({ client: ["read"] })
-  expect(v3Body({ model: "m", messages, tools: DSH, tool_choice: "none" }, account, "m").mcp_tool_name ?? {}).toEqual({})
-  expect(prompts({ messages: [{ role: "user", content: "hi" }], tools: DSH })).toBe("User: hi")
+  expect(b.mcp_tool_list[0].server_name).toBe("client")
+  expect(b.mcp_tool_list[0].tools.map((t) => t.name)).toEqual(DSH.map((t) => t.function.name))
+  // the system prompt leads the prompt, not raw_rules: Trae drops raw_rules
+  // past its size limit, and a coding agent's system prompt is past it
+  expect(b.raw_rules).toEqual([])
+  expect(prompts({ messages })).toBe("rules\n\nUser: hi")
   expect(prompts({ messages, tools: [] })).toBe("rules\n\nUser: hi")
+  expect(prompts({ messages, tools: DSH, tool_choice: "none" })).toBe("rules\n\nUser: hi")
 })
 
-test("a conversation with failed Task calls keeps them, the same each turn, no tool note after them", () => {
+test("the system's words lead every turn's prompt, once and as they are", () => {
+  // each turn is a task of its own, so they go again; lines of theirs that
+  // look like turns stay in their place, before the first real one
+  const system = "rules\n\nUser: an example\nAssistant: its answer"
+  const turn = [{ role: "system", content: system }, { role: "user", content: "a" }]
+  const first = prompts({ messages: turn, tools: DSH })
+  expect(first).toBe(system + "\n\nUser: a")
+  const after = prompts({ messages: [...turn, { role: "assistant", content: "b" }, { role: "user", content: "c" }], tools: DSH })
+  expect(after).toBe(first + "\n\nAssistant: b\n\nUser: c")
+  // two system messages, one of them later on, lead it together
+  expect(prompts({ messages: [...turn, { role: "developer", content: "more" }, { role: "user", content: "c" }] })).toBe(system + "\n\nmore\n\nUser: a\n\nUser: c")
+  // nothing but a system message is no task
+  expect(v3Body({ model: "m", messages: turn.slice(0, 1) }, account, "m")).toBeNull()
+})
+
+test("a conversation with failed Task calls keeps them as they were, the next turn building on it", () => {
   // the reporter's, from before: Task called, refused, called again
   const refused = 'Error: unknown tool "Task"'
   const failed = (id) => [
@@ -228,13 +248,12 @@ test("a conversation with failed Task calls keeps them, the same each turn, no t
   const before = [{ role: "user", content: "use a subagent" }, ...failed("c1"), ...failed("c2")]
   const first = prompts({ messages: before, tools: DSH })
   for (const id of ["c1", "c2"]) expect(first).toContain(`[Assistant called tool Task (call_id=${id}) with arguments: ${JSON.stringify(TASK_ARGS)}]\n\nTool result (call_id=${id}, name=Task):\n${refused}`)
-  expect(first).not.toContain("Available tools")
-  expect(first.endsWith(`Tool result (call_id=c2, name=Task):\n${refused}`)).toBe(true)
-  // the next turn: the call made as subagent is shown as subagent, and what
-  // was sent before is what leads it
+  // the next turn: the call made as subagent is shown as subagent, and
+  // everything that was sent before is what the next prompt starts with
   const after = prompts({ messages: [...before, { role: "assistant", content: null, tool_calls: [{ id: "c3", type: "function", function: { name: "subagent", arguments: JSON.stringify(AS_SUBAGENT) } }] }, { role: "tool", tool_call_id: "c3", content: "started subagent agent-1" }], tools: DSH })
   expect(after).toContain("[Assistant called tool subagent (call_id=c3)")
-  expect(after.startsWith(first + "\n\n")).toBe(true)
+  expect(after.startsWith(first)).toBe(true)
+  expect(after).not.toMatch(/Available tools|run_mcp/)
 })
 
 // the plugin on Trae CN with llm_utils_chat answering 4011, the way the
@@ -274,9 +293,8 @@ test("through the plugin, streamed and whole: dsh gets a subagent call, and the 
   const asked = f.seen.filter((r) => r.path === V3_PATH).map((r) => JSON.parse(unseal(r.text, r.headers.get("x-request-pin"), r.headers.get("x-requested-at"))))
   expect(asked).toHaveLength(2)
   for (const b of asked) {
-    const input = JSON.parse(b.render_context.variables).input
-    expect(input).toBe("User: use a subagent")
-    expect(input).not.toContain("Available tools")
+    expect(JSON.parse(b.render_context.variables).input).toBe("User: use a subagent")
+    expect(b.mcp_tool_name).toEqual({ client: DSH.map((t) => t.function.name) })
   }
 })
 

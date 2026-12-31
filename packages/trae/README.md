@@ -2,7 +2,7 @@
 
 [English](README.en.md) · **简体中文**
 
-> **本地定制版 `0.2.111-credits.1`**：基于上游 `0.2.111`，保留 `credits_first` 积分优先开关（开启时企业席位先走消费者网关扣 Credits，计费主机全函数 `5900000` 才回落控制台 v5；关闭时沿用上游 0.2.104+ 的 `seatVia` / 控制台 v3 回落与 403 防误报）。英文原版见 [README.en.md](README.en.md)。
+> **本地定制版 `0.2.114-credits.1`**：基于上游 `0.2.114`，保留 `credits_first` 积分优先开关（开启时企业席位先走消费者网关扣 Credits，计费主机全函数 `5900000` 才回落控制台 v5；关闭时沿用上游 0.2.104+ 的 `seatVia` / 控制台 v3 回落与 403 防误报）。英文原版见 [README.en.md](README.en.md)。
 
 两个 provider，一个包：**Trae CN**（trae.cn，字节跳动的 AI IDE，provider id 为 `trae-cn`）与 **Trae Global**（trae.ai，国际版部署，provider id 为 `trae-global`）。各自用自己的 Trae 账号登录，方式与 IDE 一样，并发出自己的模型请求。免费档同样可用。
 
@@ -125,6 +125,8 @@ Trae Global 有两个部署。登录返回的 `AIRegion`（或像 `api-us-east.t
 
 从 2026-12-21 起，Trae CN 对某些账号的所有 `llm_utils_chat`（不论模型、设备与 function）都返回 4011，而官方 app 在同一账号上仍能聊天。app 是以 SOLO agent task 的方式聊天：`POST /api/agent/v3/create_agent_task`（计费主机），而且这个 task 对那些账号返回 200（plugins#2204）。所以当 `llm_utils_chat` 以 4011 结束时，同一请求会以账号的 15/64 聊天设备与基础模型（绝不用 Max 的 `-max` id；以自身名字列出且以 `-max` 结尾的模型如 `qwen4-max` 就用那个名字，0.2.84）向 task 问一次。如果它作答，该回答就发回去，并且账号此后一小时的聊天都先走 task，一小时后或 task 一失败就再次询问 `llm_utils_chat`。如果 task 也以 4011、额度/登录码或服务器错误拒绝，4011 按原样发出。如果它拒绝的是请求本身（用它自己的码，如模型不被接受时的 4001），就把这个拒绝按其码作为 502 或 Trae 的状态而非 429 发出，账号的聊天仍先走 task（0.2.85）。
 
+- **task 的 prompt 上限（0.2.114，plugins#3142）：** task 只接受最多 256 KiB 的 `user_input`（实测 262,143 字节可答、262,147 字节拒），超限时返回与账号被拒相同的 403 / 4011；现在这类超长请求不再发给 task，`llm_utils_chat` 返回 4011 时会给出 400 `context_length_exceeded` 提示压缩上下文，而不是让账号休息的 429。
+
 自 2026-12-26 起，task 的网关要求请求同时带 `X-Helios` 与 `X-Medusa` 两个头，缺少任一个就以 `4011 access_rejected [U002]` 拒绝，且发生在检查模型之前（plugins#2998）；0.2.93-credits.7 在 `v3Headers()` 里发送两者（任意值都行，但必须都有）。`llm_utils_chat` 即使带上它们仍被拒；积分路径就是 task。
 
 当请求对 task 来说过大时，task 会以 `4011 access_rejected [U001]` 回答，这是对那一个请求的拒绝而不是对账号的（一个 2.1 MB、328 轮的请求体被整体拒绝，而同一请求体裁到 41 轮则作答并扣了 credits）。在 0.2.93-credits.8 之前，该 4011 被当作席位自身的拒绝，会让这一轮的所有请求都去控制台席位池、不扣 credits。0.2.93-credits.8 只让那一个请求回落到控制台；下一个请求仍先问 task，账号也不被标记为已拒绝。
@@ -172,6 +174,12 @@ Trae CN 的 4011 可能属于某个 `conversation_id` 而非账号：同一个 i
 v5 会在 prompt 超过约 190k 输入 token 时压缩它，并在请求没有服务器端历史时以 `4026` "no consumed history prefix available for compaction" 拒绝 —— 被展平的 v5 轮次从来没有这种历史。bridge 让展平后的 prompt 保持在 180k 输入 token 以下（`MAGPIE_TRAE_V5_INPUT_TOKENS` 可覆盖）：最旧的轮次被丢弃，保留第一条消息与最新的消息，除非第一条自己就占了四分之一的空间；单条消息超过预算时保留其尾部与系统文本。模型会被告知较早的消息或消息的开头被省略。`4026` 回答 `400`，而不是重试的 `502`。
 
 v5 的一轮像 task 的那样带 `token_usage`，其结算记录也按该轮自己的 `user_message_id` 读取：它的 `conversation_id` 每个请求都是新生成的，因此指不到任何记录。缓存读取和 credits 就在那条记录里 —— v5 的 `token_usage` 在 Trae 按缓存价格计费时仍回答 `cache_read_input_tokens` 为 0 —— 所以 v5 一轮报告的命中率与 credits 来自记录，正如 v3 的那样（0.2.99）。
+
+### 两条 Trae CN 通道是插件选项（0.2.112，plugins#2998 / #3140）
+
+自 2026-12-29 起 Trae CN 对 `v5/generate` 也返回 4011 `access_rejected [U002]`，而官方客户端的 `create_agent_task` 仍返回 200。该 task 要求 `available_tool_list` 至少 10 项，空列表会返回 403 / 4011；0.2.112 起 `v3Body` 把工具声明补齐到 16 项（客户端自有工具优先，其余用 `__trae_client_tool_slot_N` 占位），并把每项以 `client_<name>` 放进 `available_tool_list`，声明工具保留自己的 `full_label`，占位工具的调用会被丢弃而不结束本轮。
+
+供应商编辑页的 **Plugin options** 新增两个默认开启的开关：`agent_v3`（新 V3 通道 / create_agent_task）与 `agent_v5`（原 v5 通道 / v5/generate）。关闭 `agent_v5` 会跳过 v5，先问 `llm_utils_chat`，4011 时再按 `agent_v3` 回落 task；关闭 `agent_v3` 则不走 task。聊天路径本身不变。
 
 ### 一次询问没能成为回答时
 

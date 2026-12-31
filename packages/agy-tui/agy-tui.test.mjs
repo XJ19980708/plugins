@@ -2253,7 +2253,15 @@ describe.skipIf(process.platform === "win32")("the account's model list", () => 
     const fakeAgy = path.join(dir, "agy")
     const prevState = process.env.XDG_STATE_HOME
     const prevAgy = process.env.AGY_PATH
+    const prevTmp = process.env.TMPDIR
+    const temp = path.join(dir, "tmp")
     try {
+      // a model check's folder left by an earlier run, and one of now
+      fs.mkdirSync(path.join(temp, "agy-tui-models-old123"), { recursive: true })
+      fs.mkdirSync(path.join(temp, "agy-tui-models-new123"))
+      const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000)
+      fs.utimesSync(path.join(temp, "agy-tui-models-old123"), twoHoursAgo, twoHoursAgo)
+      process.env.TMPDIR = temp
       fs.mkdirSync(acpHome, { recursive: true })
       fs.writeFileSync(fakeAgy, [
         `#!${process.execPath}`,
@@ -2295,6 +2303,9 @@ describe.skipIf(process.platform === "win32")("the account's model list", () => 
       const mod1 = await import("./index.mjs?acp-pro")
       expect(await list(mod1)).toEqual(["claude-opus-5-5-high", "gemini-3.1-flash-image", "gemini-4-neon"])
       expect(fs.readFileSync(acpRuns, "utf8").trim().split("\n").length).toBe(1)
+      const checks = () => fs.readdirSync(temp).filter((name) => name.startsWith("agy-tui-models-"))
+      for (let i = 0; i < 500 && checks().length > 1; i++) await new Promise((r) => setTimeout(r, 10))
+      expect(checks()).toEqual(["agy-tui-models-new123"])
 
       // 2. No tier from agy acp -> keeps original eligibility error, never fakes models
       fs.rmSync(path.join(acpHome, "magpie-models.json"), { force: true })
@@ -2313,6 +2324,7 @@ describe.skipIf(process.platform === "win32")("the account's model list", () => 
       delete process.env.FAKE_MODELS_ERR
       prevState === undefined ? delete process.env.XDG_STATE_HOME : (process.env.XDG_STATE_HOME = prevState)
       prevAgy === undefined ? delete process.env.AGY_PATH : (process.env.AGY_PATH = prevAgy)
+      prevTmp === undefined ? delete process.env.TMPDIR : (process.env.TMPDIR = prevTmp)
       fs.rmSync(dir, { recursive: true, force: true })
     }
   })
@@ -6315,6 +6327,31 @@ describe.skipIf(process.platform === "win32")("a turn on agy's default agent", (
       delete process.env.FAKE_TUI_ANSWER
       await settled()
     })
+
+    // plugins#3114: Hermes takes the older images out of several steps at
+    // once, and the chat comes back with fewer messages than the kept one's
+    // last turn started at
+    test("plugins#3114: a chat back without three older tool images goes on in the conversation agy kept", async () => {
+      const step = (n) => [
+        { role: "assistant", content: "", tool_calls: [{ id: `shot-${n}`, type: "function", function: { name: "read", arguments: JSON.stringify({ path: `${n}.png` }) } }] },
+        { role: "tool", tool_call_id: `shot-${n}`, content: `picture ${n}\n\n[The tool returned an image; it follows in the next message.]` },
+        { role: "user", content: [{ type: "text", text: `[From the result of read (tool call shot-${n}):]` }, { type: "image_url", image_url: { url: `data:image/png;base64,${"iVBORw0KGgo=".repeat(n)}` } }] },
+        { role: "assistant", content: `saw picture ${n}` },
+      ]
+      const steps = [1, 2, 3].map(step)
+      const asked = { role: "user", content: "look at the three pictures" }
+      const next = { role: "user", content: "which one is best?" }
+      expect((await say("the second one", [asked, ...steps.flat(), next])).content).toBe("the second one")
+      const id = `fake-conversation-${turnRec().pid}`
+      await settled()
+
+      const cut = steps.map(([call, result, , answer], i) => [call, { ...result, content: [{ type: "text", text: `picture ${i + 1}` }, { type: "text", text: "[screenshot removed to save context]" }] }, answer])
+      await say("because it is sharp", [asked, ...cut.flat(), next, { role: "assistant", content: "the second one" }, { role: "user", content: "why that one?" }])
+      const args = startRec().args
+      expect(args[args.indexOf("--conversation") + 1]).toBe(id)
+      expect(turnRec().prompt).toBe("why that one?")
+      await settled()
+    }, 60_000)
 
     test("the next request types in only the new message, into the conversation agy kept; the list keeps no words", async () => {
       const m1 = [{ role: "system", content: "Be brief." }, { role: "user", content: "the first question" }]
